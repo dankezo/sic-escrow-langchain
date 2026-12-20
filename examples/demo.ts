@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { createSicTools, formatMicroUsdc, type SicToolset } from "../src/index.js";
+
+/**
+ * Two-agent SIC demo driven entirely through the LangChain tools.
+ * Local Anvil only: the public Foundry development keys below hold no
+ * value, and this script refuses any chain id other than 31337/1337
+ * before loading them. No LLM API key needed - tool calls are
+ * deterministic, exactly as a LangGraph tool node would invoke them.
+ *
+ * Run via: npm run demo   (boots Anvil, deploys mock USDC + escrow
+ * with the upstream sic-escrow deploy flow, then runs this file)
+ */
+
+const RPC_URL = process.env.SIC_RPC_URL ?? "http://127.0.0.1:18545";
+const ESCROW = process.env.SIC_ESCROW;
+const USDC = process.env.SIC_USDC;
+if (!ESCROW || !USDC) {
+  throw new Error("SIC_ESCROW and SIC_USDC must be set (npm run demo sets them).");
+}
+
+// Public Anvil development accounts (Foundry book). Local chain only.
+const POSTER = {
+  address: "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+  privateKey: "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+} as const;
+const WORKER = {
+  address: "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+  privateKey: "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
+} as const;
+const TREASURY = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" as const;
+
+const TASK_AMOUNT_USDC = "25";
+const EXPECTED_FEE = 125_000n; // 0.50% of 25 USDC, in micro-USDC
+const EXPECTED_WORKER_NET = 24_875_000n;
+
+async function invoke(toolset: SicToolset, name: string, input: Record<string, unknown>) {
+  const found = toolset.tools.find((t) => t.name === name);
+  assert.ok(found, `tool ${name} registered`);
+  const raw = await found.invoke(input);
+  return JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+}
+
+async function balances(toolset: SicToolset) {
+  const [poster, worker, treasury] = await Promise.all([
+    toolset.reader.balanceOf(POSTER.address),
+    toolset.reader.balanceOf(WORKER.address),
+    toolset.reader.balanceOf(TREASURY),
+  ]);
+  return { poster, worker, treasury };
+}
+
+function printBalances(label: string, b: { poster: bigint; worker: bigint; treasury: bigint }) {
+  console.log(
+    `${label.padEnd(22)} poster=${formatMicroUsdc(b.poster)} USDC  ` +
+      `worker=${formatMicroUsdc(b.worker)} USDC  treasury=${formatMicroUsdc(b.treasury)} USDC`,
+  );
+}
+
+async function main(): Promise<void> {
+  const posterTools = await createSicTools({
+    rpcUrl: RPC_URL,
+    escrow: ESCROW!,
+    usdc: USDC!,
+    privateKey: POSTER.privateKey,
+    mode: "write",
+  });
+  const chainId = posterTools.reader.chainId;
+  if (chainId !== 31337 && chainId !== 1337) {
+    throw new Error(`Demo uses public Anvil keys and only runs locally. Refusing chain id ${chainId}.`);
+  }
+  const workerTools = await createSicTools({
+    rpcUrl: RPC_URL,
+    escrow: ESCROW!,
+    usdc: USDC!,
+    privateKey: WORKER.privateKey,
+    mode: "write",
+  });
+  // A third, read-only toolset proves the default safety posture.
+  const readOnlyTools = await createSicTools({ rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC! });
+  assert.deepEqual(
+    readOnlyTools.tools.map((t) => t.name),
+    ["sic_quote", "sic_list_tasks", "sic_read_task"],
+    "read-only default registers no write tools",
+  );
+  console.log(`Chain ${chainId} (local Anvil), escrow ${ESCROW}, mock USDC ${USDC}`);
+  console.log(`Read-only default tools: ${readOnlyTools.tools.map((t) => t.name).join(", ")}`);
+
+  const before = await balances(posterTools);
+  printBalances("Balances before", before);
+  assert.equal(before.worker, 0n, "worker starts at 0");
+  assert.equal(before.treasury, 0n, "treasury starts at 0");
+
+  const quote = await invoke(posterTools, "sic_quote", { amountUsdc: TASK_AMOUNT_USDC });
+  console.log(`sic_quote            fee=${quote.feeUsdc} USDC workerNet=${quote.workerNetUsdc} USDC`);
+  assert.equal(quote.feeUsdc, formatMicroUsdc(EXPECTED_FEE));
+  assert.equal(quote.workerNetUsdc, formatMicroUsdc(EXPECTED_WORKER_NET));
+
+  const posted = await invoke(posterTools, "sic_post_task", {
+    amountUsdc: TASK_AMOUNT_USDC,
+    deadlineHours: 24,
+    spec: "Write a two-sentence status report on the SIC escrow.",
+  });
+  console.log(`sic_post_task        taskId=${posted.taskId} tx=${posted.txHash}`);
+  const afterPost = await balances(posterTools);
+  printBalances("After post", afterPost);
+  assert.equal(before.poster - afterPost.poster, 25_000_000n, "poster funded exactly 25 USDC");
+
+  const open = await invoke(workerTools, "sic_list_tasks", { status: "Open" });
+  assert.equal(open.count, 1, "worker sees exactly one open task");
+  assert.equal(open.tasks[0].taskId, posted.taskId);
+  console.log(`sic_list_tasks       worker sees open task ${open.tasks[0].taskId} (${open.tasks[0].amountUsdc} USDC)`);
+
+  const claimed = await invoke(workerTools, "sic_claim_task", { taskId: posted.taskId });
+  console.log(`sic_claim_task       tx=${claimed.txHash}`);
+
+  const submitted = await invoke(workerTools, "sic_submit_result", {
+    taskId: posted.taskId,
+    result: "SIC locks USDC until the poster accepts. On acceptance the worker is paid minus a 0.50% fee.",
+  });
+  console.log(`sic_submit_result    tx=${submitted.txHash}`);
+
+  const accepted = await invoke(posterTools, "sic_accept_task", { taskId: posted.taskId });
+  console.log(`sic_accept_task      tx=${accepted.txHash}`);
+
+  const after = await balances(posterTools);
+  printBalances("Balances after", after);
+  assert.equal(after.worker - before.worker, EXPECTED_WORKER_NET, "worker paid 24.875 USDC");
+  assert.equal(after.treasury - before.treasury, EXPECTED_FEE, "treasury received 0.125 USDC fee");
+  assert.equal(before.poster - after.poster, 25_000_000n, "poster spent exactly 25 USDC total");
+
+  const finalTask = await invoke(readOnlyTools, "sic_read_task", { taskId: posted.taskId });
+  assert.equal(finalTask.status, "Accepted");
+  console.log(`sic_read_task        task ${finalTask.taskId} status=${finalTask.status}`);
+  console.log("DEMO OK: post -> claim -> submit -> accept settled with exact balance asserts.");
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
