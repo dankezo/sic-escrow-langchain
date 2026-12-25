@@ -12,12 +12,12 @@ evidence files in this repository at the 0.2.1 release commit.
 | # | Requirement | Status | Evidence |
 | --- | --- | --- | --- |
 | 1 | Public MIT repository controlled by the builder, calling SIC through `sic-escrow-mcp` SDK | Done | Repo above, `LICENSE` (MIT), `sic-escrow-mcp` dependency in `package.json`, tools in `src/tools.ts` |
-| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command: https://github.com/dankezo/sic-escrow-langchain/actions/workflows/ci.yml |
+| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command, green run: https://github.com/dankezo/sic-escrow-langchain/actions/runs/51759671274 |
 | 3 | README explains install/run and links SIC, the live task board, and `npx -y sic-escrow-mcp` | Done | `README.md` (Install, Usage, Runnable demo, Links) |
 | 4 | Safe by default: read-only or dry-run unless writes are explicitly enabled | Done | Read-only default registers 6 read tools only; `mode: "dry-run"` sends nothing; `mode: "write"` needs a key. Role profiles (`poster`/`worker`/`arbiter`/`read-only`) filter write tools at registration; `maxTaskUsdc` cap and `confirmWrite` operator approval fail closed. Tests: `test/tools.test.ts` |
 | 5 | Never prints private keys; placeholder keys only in docs | Done | Keys are options/env only, never logged; audit records digests, not spec/result text or keys. Demo uses public Anvil development keys on chain 31337 only and refuses other chains |
 | 6 | Refuses Base mainnet unless `SIC_MAINNET=true` | Done | `assertChainAllowed` in `src/tools.ts`, re-checked above the SDK gate; test "mainnet gate refuses 8453 without explicit opt-in" |
-| 7 | Short pull request to siccfo/sic-escrow adding the integration to the README list, referencing #111 | Done | Upstream PR linked from the final #111 update comment; adds one integrations row, no contract changes |
+| 7 | Short pull request to siccfo/sic-escrow adding the integration to the README list, referencing #111 | Done | https://github.com/siccfo/sic-escrow/pull/148 - adds one integrations row, no contract changes |
 | 8 | Optional Base mainnet round trip of 1 USDC or less | Not claimed | No mainnet funds moved. Instead: Base Sepolia accept + dispute/resolve run with exact balances and tx links, `docs/base-sepolia-run.md` |
 
 ## Extra evidence beyond the minimum
