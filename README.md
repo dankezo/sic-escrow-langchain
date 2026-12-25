@@ -168,8 +168,8 @@ npm install sic-escrow-langchain
 # plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, ai, or llamaindex
 ```
 
-`0.3.0` is live on npm as `latest`. Registry and clean-install
-verification for every public export:
+`0.2.1` is live on npm as `latest`; `0.3.0` is staged pending
+registry approval. Registry and clean-install verification:
 [docs/npm-release.md](docs/npm-release.md).
 
 From source (this repo):
