@@ -12,7 +12,7 @@ evidence files in this repository at the 0.3.0 release commit.
 | # | Requirement | Status | Evidence |
 | --- | --- | --- | --- |
 | 1 | Public MIT repository controlled by the builder, calling SIC through `sic-escrow-mcp` SDK | Done | Repo above, `LICENSE` (MIT), `sic-escrow-mcp` dependency in `package.json`, tools in `src/tools.ts` |
-| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command, green run: https://github.com/dankezo/sic-escrow-langchain/actions/runs/51759671274 |
+| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command, green run: https://github.com/dankezo/sic-escrow-langchain/actions/runs/51795626186 |
 | 3 | README explains install/run and links SIC, the live task board, and `npx -y sic-escrow-mcp` | Done | `README.md` (Install, Usage, Runnable demo, Links) |
 | 4 | Safe by default: read-only or dry-run unless writes are explicitly enabled | Done | Read-only default registers 6 read tools only; `mode: "dry-run"` sends nothing; `mode: "write"` needs a key. Role profiles (`poster`/`worker`/`arbiter`/`read-only`) filter write tools at registration; `maxTaskUsdc` cap and `confirmWrite` operator approval fail closed. Tests: `test/tools.test.ts` |
 | 5 | Never prints private keys; placeholder keys only in docs | Done | Keys are options/env only, never logged; audit records digests, not spec/result text or keys. Demo uses public Anvil development keys on chain 31337 only and refuses other chains |
@@ -30,8 +30,8 @@ evidence files in this repository at the 0.3.0 release commit.
   SHA-256 `9207dd791fae2fb30d9981eddb47a532ee5327d9127233b578e3f9b60d300e3d`.
 - npm registry + clean-install verification for every public export:
   `docs/npm-release.md`,
-  SHA-256 `4945cf8d438d1ef76e829c1381c33c86588d39f34fed88fe972c624241600c72`
-  (0.2.0 record; later versions verified the same way at publish time).
+  SHA-256 `724164e88319d8a37398dffdf1bb6f916c07337f4d625e06d207c90418d04f32`
+  (0.3.0 live as npm `latest`, clean install verified for all 7 exports).
 - Two frameworks in one demo over the same core: LangChain poster
   (role profile + spend cap + operator approval before fund/accept)
   and LlamaIndex FunctionTool worker, plus an arbiter-profile toolset

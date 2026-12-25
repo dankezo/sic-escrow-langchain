@@ -168,8 +168,7 @@ npm install sic-escrow-langchain
 # plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, ai, or llamaindex
 ```
 
-`0.2.1` is live on npm as `latest`; `0.3.0` is staged pending
-registry approval. Registry and clean-install verification:
+`0.3.0` is live on npm as `latest`. Registry and clean-install verification:
 [docs/npm-release.md](docs/npm-release.md).
 
 From source (this repo):
@@ -257,7 +256,7 @@ Tx hashes are local Anvil hashes and differ per run (deadline timestamp). Balanc
 ## Tests
 
 ```bash
-npm test          # 29 behavior + adapter contract tests
+npm test          # 31 behavior + adapter contract tests
 npm run typecheck
 npm run build
 ```
@@ -272,7 +271,8 @@ gate, one-command Anvil demo (two frameworks, accept +
 dispute/resolve, exact balance asserts, also run in CI), recorded
 live-LLM LangGraph run, Base Sepolia run, multi-framework adapters
 (LangChain/LangGraph, OpenAI Agents, MCP, AI SDK, plain function
-calling) over one core, 29 behavior + contract tests, CI.
+calling, LlamaIndex) over one core, evidence-manifest payout gate,
+31 behavior + contract tests, CI.
 
 Acceptance checklist for bounty P1 (#111), mapped to evidence:
 [docs/acceptance-evidence.md](docs/acceptance-evidence.md).

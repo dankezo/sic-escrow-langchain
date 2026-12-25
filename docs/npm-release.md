@@ -37,3 +37,20 @@ The default toolset was `read-only` with exactly six tools:
 `sic_audit_trail`. The plain adapter executed `sic_quote` for
 25 USDC and returned fee `0.125` and worker net `24.875`.
 No transaction was sent.
+
+## 0.3.0 verification (2026-12-25)
+
+- Registry version: `0.3.0`, `dist-tags.latest`: `0.3.0`
+- Tarball: https://registry.npmjs.org/sic-escrow-langchain/-/sic-escrow-langchain-0.3.0.tgz
+- Clean install outside this repository with `@langchain/core@1.5.7`,
+  `@openai/agents@0.25.0`, `@modelcontextprotocol/sdk@1.32.3`,
+  `ai@7.1.20`, `llamaindex@0.12.1`.
+- Imports passed for all 7 public exports: root, `./core`,
+  `./openai-agents`, `./mcp`, `./ai-sdk`, `./plain`, `./llamaindex`.
+- Default toolset `read-only`, exactly 6 read tools; `sic_quote`
+  for 25 USDC returned fee `0.125`, worker net `24.875` against a
+  local mock RPC. LlamaIndex adapter registered the same 6 read tools.
+- Evidence manifest API (`buildEvidenceManifest` /
+  `verifyEvidenceManifest`, schema `sic-evidence-manifest/v1`):
+  valid manifest verified, altered file blocked.
+- No transaction sent, no mainnet, no secret used.
