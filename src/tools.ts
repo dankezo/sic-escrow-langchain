@@ -9,6 +9,13 @@ import {
   type TaskView,
 } from "sic-escrow-mcp";
 import { z } from "zod";
+import { AuditTrail } from "./audit.js";
+import {
+  verifySubmission,
+  type SubmissionExpectations,
+  type VerificationPolicy,
+  type VerificationResult,
+} from "./verification.js";
 
 /**
  * Safety model, mirroring the SIC acceptance criteria:
@@ -31,6 +38,10 @@ export type SicToolsOptions = {
   privateKey?: string;
   mode?: SicToolsMode;
   allowMainnet?: boolean;
+  /** Shared audit trail; a fresh in-memory one is created if omitted. */
+  auditTrail?: AuditTrail;
+  /** Payout verification policy. Evidence anchor required by default. */
+  verificationPolicy?: VerificationPolicy;
 };
 
 export const BASE_MAINNET_CHAIN_ID = 8453;
@@ -79,6 +90,8 @@ function taskToJson(task: TaskView): Record<string, unknown> {
     amountUsdc: formatMicroUsdc(task.amount),
     amountMicro: task.amount.toString(),
     deadline: task.deadline.toString(),
+    postedAt: task.postedAt.toString(),
+    submittedAt: task.submittedAt.toString(),
     status: task.statusName,
     feeBpsSnapshot: task.feeBpsSnapshot,
     specHash: task.specHash,
@@ -91,11 +104,72 @@ const amountField = z
   .describe('Task amount in USDC as a decimal string, e.g. "25" or "24.875".');
 const taskIdField = z.string().describe('Numeric SIC task id as a string, e.g. "1".');
 
+const expectationFields = {
+  expectedPoster: z.string().optional().describe("Expected poster address; payout blocked on mismatch."),
+  expectedWorker: z.string().optional().describe("Expected worker address; payout blocked on mismatch."),
+  expectedAmountUsdc: z
+    .string()
+    .optional()
+    .describe('Expected task amount in USDC, e.g. "25"; payout blocked on mismatch.'),
+  expectedDeadline: z
+    .string()
+    .optional()
+    .describe("Expected deadline as unix seconds; payout blocked on mismatch."),
+  expectedSpec: z
+    .string()
+    .optional()
+    .describe("Expected spec text; re-hashed and compared to the on-chain specHash."),
+  expectedResult: z
+    .string()
+    .optional()
+    .describe(
+      "Expected result text; re-hashed and compared to the on-chain resultHash. Required unless expectedResultHash is given.",
+    ),
+  expectedResultHash: z
+    .string()
+    .optional()
+    .describe("Expected on-chain resultHash (0x + 64 hex), alternative to expectedResult."),
+  evidenceUri: z.string().optional().describe("Off-chain evidence location, recorded in the audit trail."),
+  evidenceDigest: z
+    .string()
+    .optional()
+    .describe("Off-chain evidence digest (0x + 64 hex), recorded in the audit trail."),
+};
+
+type ExpectationInput = {
+  expectedPoster?: string;
+  expectedWorker?: string;
+  expectedAmountUsdc?: string;
+  expectedDeadline?: string;
+  expectedSpec?: string;
+  expectedResult?: string;
+  expectedResultHash?: string;
+  evidenceUri?: string;
+  evidenceDigest?: string;
+};
+
+function toExpectations(input: ExpectationInput): SubmissionExpectations {
+  return {
+    expectedPoster: input.expectedPoster,
+    expectedWorker: input.expectedWorker,
+    expectedAmountMicro:
+      input.expectedAmountUsdc === undefined ? undefined : parseUsdc(input.expectedAmountUsdc),
+    expectedDeadline:
+      input.expectedDeadline === undefined ? undefined : BigInt(input.expectedDeadline),
+    expectedSpec: input.expectedSpec,
+    expectedResult: input.expectedResult,
+    expectedResultHash: input.expectedResultHash,
+    evidenceUri: input.evidenceUri,
+    evidenceDigest: input.evidenceDigest,
+  };
+}
+
 export type SicToolset = {
   tools: StructuredToolInterface[];
   reader: SicReader;
   client: SicClient | null;
   mode: SicToolsMode;
+  auditTrail: AuditTrail;
 };
 
 /**
@@ -107,6 +181,8 @@ export function createSicToolsFromClients(args: {
   client?: SicClient | null;
   mode?: SicToolsMode;
   allowMainnet?: boolean;
+  auditTrail?: AuditTrail;
+  verificationPolicy?: VerificationPolicy;
 }): SicToolset {
   const mode = args.mode ?? "read-only";
   const allowMainnet = args.allowMainnet ?? mainnetOptedIn();
@@ -116,6 +192,30 @@ export function createSicToolsFromClients(args: {
   }
   const reader = args.reader;
   const client = args.client ?? null;
+  const auditTrail = args.auditTrail ?? new AuditTrail();
+  const verificationPolicy = args.verificationPolicy ?? {};
+
+  async function verifyTask(
+    taskId: string,
+    input: ExpectationInput,
+    actorRole: string,
+  ): Promise<VerificationResult> {
+    const task = await reader.readTask(BigInt(taskId));
+    const result = verifySubmission(task, toExpectations(input), verificationPolicy);
+    auditTrail.append({
+      action: "verifySubmission",
+      decision: result.ok ? "verified" : "rejected",
+      taskId,
+      actorRole,
+      evidenceDigest: result.evidenceDigest,
+      details: {
+        status: result.status,
+        failures: result.failures,
+        evidenceUri: input.evidenceUri ?? null,
+      },
+    });
+    return result;
+  }
 
   const readTools: StructuredToolInterface[] = [
     tool(
@@ -164,10 +264,36 @@ export function createSicToolsFromClients(args: {
         schema: z.object({ taskId: taskIdField }),
       },
     ),
+    tool(
+      async (input: { taskId: string } & ExpectationInput) => {
+        const result = await verifyTask(input.taskId, input, "verifier");
+        return JSON.stringify({ ...result, auditHeadHash: auditTrail.headHash });
+      },
+      {
+        name: "sic_verify_submission",
+        description:
+          "Verify a submitted SIC task before payout: status, poster, worker, amount, deadline, spec/result hashes and evidence anchor. Fail-closed; sends no transaction. The decision is written to the audit trail.",
+        schema: z.object({ taskId: taskIdField, ...expectationFields }),
+      },
+    ),
+    tool(
+      async () =>
+        JSON.stringify({
+          ...auditTrail.verify(),
+          records: auditTrail.records,
+          jsonl: auditTrail.exportJsonl(),
+        }),
+      {
+        name: "sic_audit_trail",
+        description:
+          "Export and verify the append-only hash-chained audit trail of verification decisions and write actions. Detects edited, deleted or reordered records. Read-only.",
+        schema: z.object({}),
+      },
+    ),
   ];
 
   if (mode === "read-only") {
-    return { tools: readTools, reader, client, mode };
+    return { tools: readTools, reader, client, mode, auditTrail };
   }
 
   // In dry-run mode every write tool reports the call it would make and
@@ -176,12 +302,77 @@ export function createSicToolsFromClients(args: {
     action: string,
     params: Record<string, unknown>,
     send: () => Promise<Record<string, unknown>>,
+    audit: {
+      taskId?: string | null;
+      actorRole: string;
+      evidenceDigest?: string | null;
+      details?: Record<string, unknown>;
+    },
   ): Promise<string> {
     if (mode === "dry-run") {
-      return JSON.stringify({ dryRun: true, action, params });
+      const record = auditTrail.append({
+        action,
+        decision: "dry-run",
+        taskId: audit.taskId ?? null,
+        actorRole: audit.actorRole,
+        evidenceDigest: audit.evidenceDigest ?? null,
+        details: audit.details ?? {},
+      });
+      return JSON.stringify({ dryRun: true, action, params, auditHash: record.hash });
     }
-    const result = await send();
-    return JSON.stringify({ dryRun: false, action, ...result });
+    try {
+      const result = await send();
+      const record = auditTrail.append({
+        action,
+        decision: "executed",
+        taskId:
+          audit.taskId ?? (typeof result.taskId === "string" ? result.taskId : null),
+        actorRole: audit.actorRole,
+        evidenceDigest: audit.evidenceDigest ?? null,
+        details: { ...(audit.details ?? {}), txHash: result.txHash ?? null },
+      });
+      return JSON.stringify({ dryRun: false, action, ...result, auditHash: record.hash });
+    } catch (error) {
+      auditTrail.append({
+        action,
+        decision: "failed",
+        taskId: audit.taskId ?? null,
+        actorRole: audit.actorRole,
+        evidenceDigest: audit.evidenceDigest ?? null,
+        details: {
+          ...(audit.details ?? {}),
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+      throw error;
+    }
+  }
+
+  /** Payout actions (accept/finalize) verify first and fail closed. */
+  async function runPayout(
+    action: "acceptTask" | "finalizeTask",
+    input: { taskId: string } & ExpectationInput,
+    actorRole: string,
+    send: () => Promise<Record<string, unknown>>,
+  ): Promise<string> {
+    const verification = await verifyTask(input.taskId, input, actorRole);
+    if (!verification.ok) {
+      return JSON.stringify({
+        dryRun: mode === "dry-run",
+        action,
+        taskId: input.taskId,
+        executed: false,
+        blocked: true,
+        verification,
+        auditHeadHash: auditTrail.headHash,
+      });
+    }
+    return runWrite(action, { taskId: input.taskId }, send, {
+      taskId: input.taskId,
+      actorRole,
+      evidenceDigest: verification.evidenceDigest,
+      details: { verification: "passed", evidenceUri: input.evidenceUri ?? null },
+    });
   }
 
   const writeTools: StructuredToolInterface[] = [
@@ -195,6 +386,10 @@ export function createSicToolsFromClients(args: {
           async () => {
             const posted = await client!.postTask(amount, deadline, input.spec);
             return { taskId: posted.taskId.toString(), txHash: posted.hash };
+          },
+          {
+            actorRole: "poster",
+            details: { amountUsdc: input.amountUsdc, deadline: deadline.toString() },
           },
         );
       },
@@ -211,10 +406,15 @@ export function createSicToolsFromClients(args: {
     ),
     tool(
       async ({ taskId }: { taskId: string }) =>
-        runWrite("claimTask", { taskId }, async () => {
-          const tx = await client!.claimTask(BigInt(taskId));
-          return { taskId, txHash: tx.hash };
-        }),
+        runWrite(
+          "claimTask",
+          { taskId },
+          async () => {
+            const tx = await client!.claimTask(BigInt(taskId));
+            return { taskId, txHash: tx.hash };
+          },
+          { taskId, actorRole: "worker" },
+        ),
       {
         name: "sic_claim_task",
         description:
@@ -224,10 +424,15 @@ export function createSicToolsFromClients(args: {
     ),
     tool(
       async ({ taskId, result }: { taskId: string; result: string }) =>
-        runWrite("submitResult", { taskId, result }, async () => {
-          const tx = await client!.submitResult(BigInt(taskId), result);
-          return { taskId, txHash: tx.hash };
-        }),
+        runWrite(
+          "submitResult",
+          { taskId, result },
+          async () => {
+            const tx = await client!.submitResult(BigInt(taskId), result);
+            return { taskId, txHash: tx.hash };
+          },
+          { taskId, actorRole: "worker" },
+        ),
       {
         name: "sic_submit_result",
         description:
@@ -239,24 +444,29 @@ export function createSicToolsFromClients(args: {
       },
     ),
     tool(
-      async ({ taskId }: { taskId: string }) =>
-        runWrite("acceptTask", { taskId }, async () => {
-          const tx = await client!.acceptTask(BigInt(taskId));
-          return { taskId, txHash: tx.hash };
+      async (input: { taskId: string } & ExpectationInput) =>
+        runPayout("acceptTask", input, "poster", async () => {
+          const tx = await client!.acceptTask(BigInt(input.taskId));
+          return { taskId: input.taskId, txHash: tx.hash, executed: true };
         }),
       {
         name: "sic_accept_task",
         description:
-          "Accept a submitted SIC task as the poster. Pays the worker the task amount minus the protocol fee. Sends a transaction in write mode.",
-        schema: z.object({ taskId: taskIdField }),
+          "Accept a submitted SIC task as the poster, but only after fail-closed verification of status, parties, amount, deadline and the expected result/spec hashes. Mismatch or a missing evidence anchor blocks the payout and sends nothing. Pays the worker minus the protocol fee when verification passes.",
+        schema: z.object({ taskId: taskIdField, ...expectationFields }),
       },
     ),
     tool(
       async ({ taskId }: { taskId: string }) =>
-        runWrite("refundTask", { taskId }, async () => {
-          const tx = await client!.refundTask(BigInt(taskId));
-          return { taskId, txHash: tx.hash };
-        }),
+        runWrite(
+          "refundTask",
+          { taskId },
+          async () => {
+            const tx = await client!.refundTask(BigInt(taskId));
+            return { taskId, txHash: tx.hash };
+          },
+          { taskId, actorRole: "poster" },
+        ),
       {
         name: "sic_refund_task",
         description:
@@ -264,9 +474,40 @@ export function createSicToolsFromClients(args: {
         schema: z.object({ taskId: taskIdField }),
       },
     ),
+    tool(
+      async ({ taskId }: { taskId: string }) =>
+        runWrite(
+          "cancelTask",
+          { taskId },
+          async () => {
+            const tx = await client!.cancelTask(BigInt(taskId));
+            return { taskId, txHash: tx.hash };
+          },
+          { taskId, actorRole: "poster" },
+        ),
+      {
+        name: "sic_cancel_task",
+        description:
+          "Cancel an unclaimed open SIC task as the poster and recover the full escrowed amount, where the escrow rules allow it. Sends a transaction in write mode.",
+        schema: z.object({ taskId: taskIdField }),
+      },
+    ),
+    tool(
+      async (input: { taskId: string } & ExpectationInput) =>
+        runPayout("finalizeTask", input, "keeper", async () => {
+          const tx = await client!.finalizeTask(BigInt(input.taskId));
+          return { taskId: input.taskId, txHash: tx.hash, executed: true };
+        }),
+      {
+        name: "sic_finalize_task",
+        description:
+          "Finalize a submitted SIC task after the review window, paying the worker like accept. Permissionless on-chain, but this tool still requires the same fail-closed verification as accept before sending.",
+        schema: z.object({ taskId: taskIdField, ...expectationFields }),
+      },
+    ),
   ];
 
-  return { tools: [...readTools, ...writeTools], reader, client, mode };
+  return { tools: [...readTools, ...writeTools], reader, client, mode, auditTrail };
 }
 
 /**
@@ -286,5 +527,12 @@ export async function createSicTools(options: SicToolsOptions): Promise<SicTools
       ? await createSicClient({ rpcUrl: options.rpcUrl, escrow, usdc, privateKey: options.privateKey! })
       : await createSicReader({ rpcUrl: options.rpcUrl, escrow, usdc });
   const client = mode === "write" ? (reader as SicClient) : null;
-  return createSicToolsFromClients({ reader, client, mode, allowMainnet });
+  return createSicToolsFromClients({
+    reader,
+    client,
+    mode,
+    allowMainnet,
+    auditTrail: options.auditTrail,
+    verificationPolicy: options.verificationPolicy,
+  });
 }

@@ -80,7 +80,7 @@ async function main(): Promise<void> {
   const readOnlyTools = await createSicTools({ rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC! });
   assert.deepEqual(
     readOnlyTools.tools.map((t) => t.name),
-    ["sic_quote", "sic_list_tasks", "sic_read_task"],
+    ["sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_audit_trail"],
     "read-only default registers no write tools",
   );
   console.log(`Chain ${chainId} (local Anvil), escrow ${ESCROW}, mock USDC ${USDC}`);
@@ -114,14 +114,47 @@ async function main(): Promise<void> {
   const claimed = await invoke(workerTools, "sic_claim_task", { taskId: posted.taskId });
   console.log(`sic_claim_task       tx=${claimed.txHash}`);
 
+  const resultText =
+    "SIC locks USDC until the poster accepts. On acceptance the worker is paid minus a 0.50% fee.";
   const submitted = await invoke(workerTools, "sic_submit_result", {
     taskId: posted.taskId,
-    result: "SIC locks USDC until the poster accepts. On acceptance the worker is paid minus a 0.50% fee.",
+    result: resultText,
   });
   console.log(`sic_submit_result    tx=${submitted.txHash}`);
 
-  const accepted = await invoke(posterTools, "sic_accept_task", { taskId: posted.taskId });
-  console.log(`sic_accept_task      tx=${accepted.txHash}`);
+  // Verification-before-accept: a tampered expected result must block
+  // the payout and send nothing; the exact result must pass.
+  const expectations = {
+    expectedPoster: POSTER.address,
+    expectedWorker: WORKER.address,
+    expectedAmountUsdc: TASK_AMOUNT_USDC,
+    expectedSpec: "Write a two-sentence status report on the SIC escrow.",
+    evidenceUri: "https://example.invalid/sic-demo-evidence",
+  };
+  const blocked = await invoke(posterTools, "sic_accept_task", {
+    taskId: posted.taskId,
+    ...expectations,
+    expectedResult: "tampered result",
+  });
+  assert.equal(blocked.blocked, true, "tampered result blocks accept");
+  assert.equal(blocked.executed, false, "blocked accept sends nothing");
+  console.log(
+    `sic_accept_task      BLOCKED on tampered result (${blocked.verification.failures.join("; ")})`,
+  );
+
+  const accepted = await invoke(posterTools, "sic_accept_task", {
+    taskId: posted.taskId,
+    ...expectations,
+    expectedResult: resultText,
+  });
+  assert.equal(accepted.executed, true, "verified accept executes");
+  console.log(`sic_accept_task      tx=${accepted.txHash} (verification passed)`);
+
+  const audit = await invoke(posterTools, "sic_audit_trail", {});
+  assert.equal(audit.valid, true, "audit trail hash-chain verifies");
+  console.log(
+    `sic_audit_trail      ${audit.checked} records, valid=${audit.valid}, head=${audit.headHash.slice(0, 18)}...`,
+  );
 
   const after = await balances(posterTools);
   printBalances("Balances after", after);

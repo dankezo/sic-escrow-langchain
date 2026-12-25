@@ -10,3 +10,20 @@ export {
   type SicToolsOptions,
   type SicToolset,
 } from "./tools.js";
+export {
+  AUDIT_GENESIS_HASH,
+  AuditTrail,
+  auditRecordHash,
+  verifyAuditTrail,
+  type AuditAppendInput,
+  type AuditDecision,
+  type AuditRecord,
+  type AuditVerification,
+} from "./audit.js";
+export {
+  verifySubmission,
+  type SubmissionExpectations,
+  type VerificationCheck,
+  type VerificationPolicy,
+  type VerificationResult,
+} from "./verification.js";
