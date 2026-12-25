@@ -6,7 +6,10 @@ export {
   formatMicroUsdc,
   mainnetOptedIn,
   parseUsdc,
+  type SicRoleProfile,
   type SicToolsMode,
+  type SicWriteConfirmationHook,
+  type SicWriteConfirmationRequest,
   type SicToolsOptions,
   type SicToolset,
 } from "./tools.js";

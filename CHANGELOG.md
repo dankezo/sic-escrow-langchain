@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.1 - 2026-12-25
+
+- Role profiles: `roleProfile: "poster" | "worker" | "arbiter" |
+  "read-only"` filters write tools at registration (least
+  privilege). Omitting it keeps 0.2.0 behavior.
+- Per-task spend cap `maxTaskUsdc` (exact BigInt micro-USDC) and
+  operator approval hook `confirmWrite` with `confirmTimeoutMs`;
+  both fail closed, send nothing on rejection, and audit it.
+- Claim requires `Open`, submit requires `Assigned` + assigned
+  worker signer (duplicate claim / wrong worker block fail-closed).
+- Demo now runs two frameworks over one core (LangChain poster with
+  approval checkpoints + plain function-calling worker + arbiter
+  profile) and CI runs the Anvil demo on every push.
+- Acceptance evidence manifest: docs/acceptance-evidence.md.
+- 29 behavior + adapter contract tests.
+
 ## 0.2.0 - 2026-12-25
 
 - Multi-framework adapters over one safety-gated core: LangChain /

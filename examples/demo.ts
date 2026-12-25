@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createSicTools, formatMicroUsdc, type SicToolset } from "../src/index.js";
+import { toPlainFunctionTools } from "../src/adapters/plain.js";
 
 /**
  * Two-agent SIC demo driven entirely through the LangChain tools.
@@ -63,12 +64,22 @@ function printBalances(label: string, b: { poster: bigint; worker: bigint; treas
 }
 
 async function main(): Promise<void> {
+  const approvals: string[] = [];
   const posterTools = await createSicTools({
     rpcUrl: RPC_URL,
     escrow: ESCROW!,
     usdc: USDC!,
     privateKey: POSTER.privateKey,
     mode: "write",
+    roleProfile: "poster",
+    maxTaskUsdc: "25",
+    confirmWrite: async (request) => {
+      approvals.push(request.action);
+      console.log(
+        `operator approval    ${request.action} task=${request.taskId ?? "new"} amount=${request.amountUsdc ?? "?"} USDC -> approved`,
+      );
+      return true;
+    },
   });
   const chainId = posterTools.reader.chainId;
   if (chainId !== 31337 && chainId !== 1337) {
@@ -80,7 +91,14 @@ async function main(): Promise<void> {
     usdc: USDC!,
     privateKey: WORKER.privateKey,
     mode: "write",
+    roleProfile: "worker",
+    maxTaskUsdc: "25",
   });
+  // Second framework over the same core: the worker agent speaks
+  // plain OpenAI-compatible function calling, the poster LangChain.
+  const workerPlain = toPlainFunctionTools(workerTools);
+  const invokePlain = async (name: string, input: Record<string, unknown>) =>
+    JSON.parse(await workerPlain.execute(name, input));
   // A third, read-only toolset proves the default safety posture.
   const readOnlyTools = await createSicTools({ rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC! });
   assert.deepEqual(
@@ -111,17 +129,17 @@ async function main(): Promise<void> {
   printBalances("After post", afterPost);
   assert.equal(before.poster - afterPost.poster, 25_000_000n, "poster funded exactly 25 USDC");
 
-  const open = await invoke(workerTools, "sic_list_tasks", { status: "Open" });
+  const open = await invokePlain("sic_list_tasks", { status: "Open" });
   assert.equal(open.count, 1, "worker sees exactly one open task");
   assert.equal(open.tasks[0].taskId, posted.taskId);
   console.log(`sic_list_tasks       worker sees open task ${open.tasks[0].taskId} (${open.tasks[0].amountUsdc} USDC)`);
 
-  const claimed = await invoke(workerTools, "sic_claim_task", { taskId: posted.taskId });
+  const claimed = await invokePlain("sic_claim_task", { taskId: posted.taskId });
   console.log(`sic_claim_task       tx=${claimed.txHash}`);
 
   const resultText =
     "SIC locks USDC until the poster accepts. On acceptance the worker is paid minus a 0.50% fee.";
-  const submitted = await invoke(workerTools, "sic_submit_result", {
+  const submitted = await invokePlain("sic_submit_result", {
     taskId: posted.taskId,
     result: resultText,
   });
@@ -173,15 +191,15 @@ async function main(): Promise<void> {
   // Second task: dispute -> preview -> arbiter resolve at 60% worker share.
   const arbiterTools = await createSicTools({
     rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC!,
-    privateKey: ARBITER.privateKey, mode: "write",
+    privateKey: ARBITER.privateKey, mode: "write", roleProfile: "arbiter", maxTaskUsdc: "25",
   });
   const beforeDispute = await balances(posterTools);
   const posted2 = await invoke(posterTools, "sic_post_task", {
     amountUsdc: TASK_AMOUNT_USDC, deadlineHours: 24,
     spec: "Write a two-sentence status report on the SIC escrow.",
   });
-  await invoke(workerTools, "sic_claim_task", { taskId: posted2.taskId });
-  await invoke(workerTools, "sic_submit_result", { taskId: posted2.taskId, result: "partial draft" });
+  await invokePlain("sic_claim_task", { taskId: posted2.taskId });
+  await invokePlain("sic_submit_result", { taskId: posted2.taskId, result: "partial draft" });
   const disputed = await invoke(posterTools, "sic_dispute_task", {
     taskId: posted2.taskId, reason: "result is a partial draft, not the spec",
   });
@@ -193,11 +211,11 @@ async function main(): Promise<void> {
   assert.equal(preview.workerNetUsdc, "14.925");
   assert.equal(preview.posterRefundUsdc, "10");
   console.log(`sic_preview_resolve  workerNet=${preview.workerNetUsdc} fee=${preview.feeUsdc} posterRefund=${preview.posterRefundUsdc}`);
-  const strangerResolve = await invoke(posterTools, "sic_resolve_dispute", {
-    taskId: posted2.taskId, workerShareBps: 6000,
-  });
-  assert.equal(strangerResolve.blocked, true, "non-arbiter resolve blocked");
-  console.log(`sic_resolve_dispute  BLOCKED for non-arbiter (${strangerResolve.reason})`);
+  assert.ok(
+    !posterTools.tools.some((t) => t.name === "sic_resolve_dispute"),
+    "poster profile does not register arbiter resolve",
+  );
+  console.log("sic_resolve_dispute  not registered for poster profile (least privilege)");
   const resolved = await invoke(arbiterTools, "sic_resolve_dispute", {
     taskId: posted2.taskId, workerShareBps: 6000,
   });
@@ -211,7 +229,9 @@ async function main(): Promise<void> {
   const resolvedTask = await invoke(readOnlyTools, "sic_read_task", { taskId: posted2.taskId });
   assert.equal(resolvedTask.status, "Resolved");
   console.log(`sic_read_task        task ${resolvedTask.taskId} status=${resolvedTask.status}`);
-  console.log("DEMO OK: accept path + dispute/resolve path settled with exact balance asserts.");
+  assert.ok(approvals.includes("postTask") && approvals.includes("acceptTask"), "approval checkpoints before fund and accept");
+  console.log(`operator approvals   ${approvals.join(", ")}`);
+  console.log("DEMO OK: LangChain poster + plain-function-calling worker + arbiter profile; accept and dispute/resolve settled with exact balance asserts.");
 }
 
 main().catch((error) => {

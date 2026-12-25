@@ -31,6 +31,49 @@ import {
  */
 export type SicToolsMode = "read-only" | "dry-run" | "write";
 
+/**
+ * Least-privilege registration profile. Read tools are always
+ * registered; write tools are filtered by role before the toolset is
+ * handed to an agent. Omitting the profile keeps the 0.2.0 behavior
+ * (all write tools in dry-run/write mode) for compatibility.
+ */
+export type SicRoleProfile = "read-only" | "poster" | "worker" | "arbiter";
+
+export type SicWriteConfirmationRequest = {
+  action: string;
+  actorRole: string;
+  taskId: string | null;
+  /** Task amount in USDC when known before sending, else null. */
+  amountUsdc: string | null;
+  params: Record<string, unknown>;
+};
+
+/**
+ * Operator approval hook for real writes. Return true to allow the
+ * transaction. False, a thrown/rejected error, a non-boolean result,
+ * or a timeout all fail closed: nothing is sent and the rejection is
+ * written to the audit trail. Dry-run sends nothing, so it does not
+ * ask for approval.
+ */
+export type SicWriteConfirmationHook = (
+  request: SicWriteConfirmationRequest,
+) => boolean | Promise<boolean>;
+
+const PROFILE_WRITE_TOOLS: Record<SicRoleProfile, ReadonlySet<string>> = {
+  "read-only": new Set(),
+  poster: new Set([
+    "sic_post_task",
+    "sic_accept_task",
+    "sic_refund_task",
+    "sic_cancel_task",
+    "sic_finalize_task",
+    "sic_assign_worker",
+    "sic_dispute_task",
+  ]),
+  worker: new Set(["sic_claim_task", "sic_submit_result", "sic_dispute_task"]),
+  arbiter: new Set(["sic_resolve_dispute"]),
+};
+
 export type SicToolsOptions = {
   rpcUrl: string;
   escrow: string;
@@ -45,6 +88,18 @@ export type SicToolsOptions = {
   auditTrailPath?: string;
   /** Payout verification policy. Evidence anchor required by default. */
   verificationPolicy?: VerificationPolicy;
+  /** Least-privilege write-tool registration profile. */
+  roleProfile?: SicRoleProfile;
+  /**
+   * Per-task spend cap in USDC as a decimal string, e.g. "25".
+   * Post/fund and payout/resolve actions above the cap are blocked
+   * fail-closed and send nothing. Parsed exactly to micro-USDC.
+   */
+  maxTaskUsdc?: string;
+  /** Operator approval hook for real writes; fail-closed. */
+  confirmWrite?: SicWriteConfirmationHook;
+  /** Approval timeout in milliseconds. Default 30000. */
+  confirmTimeoutMs?: number;
 };
 
 export const BASE_MAINNET_CHAIN_ID = 8453;
@@ -174,6 +229,8 @@ export type SicToolset = {
   client: SicClient | null;
   mode: SicToolsMode;
   auditTrail: AuditTrail;
+  roleProfile: SicRoleProfile | null;
+  maxTaskUsdc: string | null;
 };
 
 /**
@@ -188,6 +245,10 @@ export function createSicToolsFromClients(args: {
   auditTrail?: AuditTrail;
   auditTrailPath?: string;
   verificationPolicy?: VerificationPolicy;
+  roleProfile?: SicRoleProfile;
+  maxTaskUsdc?: string;
+  confirmWrite?: SicWriteConfirmationHook;
+  confirmTimeoutMs?: number;
 }): SicToolset {
   const mode = args.mode ?? "read-only";
   const allowMainnet = args.allowMainnet ?? mainnetOptedIn();
@@ -199,6 +260,15 @@ export function createSicToolsFromClients(args: {
   const client = args.client ?? null;
   const auditTrail = args.auditTrail ?? (args.auditTrailPath ? AuditTrail.openFile(args.auditTrailPath) : new AuditTrail());
   const verificationPolicy = args.verificationPolicy ?? {};
+  const roleProfile = args.roleProfile ?? null;
+  if (roleProfile !== null && !(roleProfile in PROFILE_WRITE_TOOLS)) {
+    throw new Error(`Unknown roleProfile "${String(roleProfile)}".`);
+  }
+  const maxTaskMicro = args.maxTaskUsdc === undefined ? null : parseUsdc(args.maxTaskUsdc);
+  const confirmTimeoutMs = args.confirmTimeoutMs ?? 30_000;
+  if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0) {
+    throw new Error("confirmTimeoutMs must be a positive finite number.");
+  }
 
   async function verifyTask(
     taskId: string,
@@ -319,8 +389,16 @@ export function createSicToolsFromClients(args: {
     ),
   ];
 
-  if (mode === "read-only") {
-    return { tools: readTools, reader, client, mode, auditTrail };
+  if (mode === "read-only" || roleProfile === "read-only") {
+    return {
+      tools: readTools,
+      reader,
+      client,
+      mode,
+      auditTrail,
+      roleProfile,
+      maxTaskUsdc: maxTaskMicro === null ? null : formatMicroUsdc(maxTaskMicro),
+    };
   }
 
   // In dry-run mode every write tool reports the call it would make and
@@ -334,8 +412,37 @@ export function createSicToolsFromClients(args: {
       actorRole: string;
       evidenceDigest?: string | null;
       details?: Record<string, unknown>;
+      /** Exact task amount when known; checked against maxTaskUsdc. */
+      amountMicro?: bigint | null;
     },
   ): Promise<string> {
+    if (maxTaskMicro !== null && audit.amountMicro != null && audit.amountMicro > maxTaskMicro) {
+      const reason =
+        `task amount ${formatMicroUsdc(audit.amountMicro)} USDC exceeds maxTaskUsdc ` +
+        `${formatMicroUsdc(maxTaskMicro)} USDC`;
+      const record = auditTrail.append({
+        action,
+        decision: "rejected",
+        taskId: audit.taskId ?? null,
+        actorRole: audit.actorRole,
+        evidenceDigest: audit.evidenceDigest ?? null,
+        details: {
+          ...(audit.details ?? {}),
+          reason,
+          amountUsdc: formatMicroUsdc(audit.amountMicro),
+          maxTaskUsdc: formatMicroUsdc(maxTaskMicro),
+        },
+      });
+      return JSON.stringify({
+        dryRun: mode === "dry-run",
+        action,
+        taskId: audit.taskId ?? null,
+        executed: false,
+        blocked: true,
+        reason,
+        auditHash: record.hash,
+      });
+    }
     if (mode === "dry-run") {
       const record = auditTrail.append({
         action,
@@ -346,6 +453,54 @@ export function createSicToolsFromClients(args: {
         details: audit.details ?? {},
       });
       return JSON.stringify({ dryRun: true, action, params, auditHash: record.hash });
+    }
+    if (args.confirmWrite) {
+      let approved = false;
+      let rejection = "operator approval was not granted";
+      try {
+        const verdict = await Promise.race([
+          Promise.resolve(
+            args.confirmWrite({
+              action,
+              actorRole: audit.actorRole,
+              taskId: audit.taskId ?? null,
+              amountUsdc:
+                audit.amountMicro == null ? null : formatMicroUsdc(audit.amountMicro),
+              params,
+            }),
+          ),
+          new Promise<never>((_resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error(`operator approval timed out after ${confirmTimeoutMs}ms`)),
+              confirmTimeoutMs,
+            );
+            timer.unref?.();
+          }),
+        ]);
+        approved = verdict === true;
+        if (!approved) rejection = "operator approval returned a non-true result";
+      } catch (error) {
+        rejection = error instanceof Error ? error.message : String(error);
+      }
+      if (!approved) {
+        const record = auditTrail.append({
+          action,
+          decision: "rejected",
+          taskId: audit.taskId ?? null,
+          actorRole: audit.actorRole,
+          evidenceDigest: audit.evidenceDigest ?? null,
+          details: { ...(audit.details ?? {}), reason: rejection },
+        });
+        return JSON.stringify({
+          dryRun: false,
+          action,
+          taskId: audit.taskId ?? null,
+          executed: false,
+          blocked: true,
+          reason: rejection,
+          auditHash: record.hash,
+        });
+      }
     }
     try {
       const result = await send();
@@ -394,10 +549,12 @@ export function createSicToolsFromClients(args: {
         auditHeadHash: auditTrail.headHash,
       });
     }
+    const task = await reader.readTask(BigInt(input.taskId));
     return runWrite(action, { taskId: input.taskId }, send, {
       taskId: input.taskId,
       actorRole,
       evidenceDigest: verification.evidenceDigest,
+      amountMicro: task.amount,
       details: { verification: "passed", evidenceUri: input.evidenceUri ?? null },
     });
   }
@@ -425,6 +582,7 @@ export function createSicToolsFromClients(args: {
           },
           {
             actorRole: "poster",
+            amountMicro: amount,
             details: { amountUsdc: input.amountUsdc, deadline: deadline.toString() },
           },
         );
@@ -441,38 +599,48 @@ export function createSicToolsFromClients(args: {
       },
     ),
     tool(
-      async ({ taskId }: { taskId: string }) =>
-        runWrite(
+      async ({ taskId }: { taskId: string }) => {
+        const task = await reader.readTask(BigInt(taskId));
+        if (task.statusName !== "Open")
+          return blocked("claimTask", taskId, `task status is ${task.statusName}, expected Open`, "worker");
+        return runWrite(
           "claimTask",
           { taskId },
           async () => {
             const tx = await client!.claimTask(BigInt(taskId));
-            return { taskId, txHash: tx.hash };
+            return { taskId, txHash: tx.hash, executed: true };
           },
-          { taskId, actorRole: "worker" },
-        ),
+          { taskId, actorRole: "worker", amountMicro: task.amount },
+        );
+      },
       {
         name: "sic_claim_task",
         description:
-          "Claim an open SIC task as the worker. Sends a transaction in write mode.",
+          "Claim an open SIC task as the worker. Blocked fail-closed if the task is not Open (including duplicate claims). Sends a transaction in write mode.",
         schema: z.object({ taskId: taskIdField }),
       },
     ),
     tool(
-      async ({ taskId, result }: { taskId: string; result: string }) =>
-        runWrite(
+      async ({ taskId, result }: { taskId: string; result: string }) => {
+        const task = await reader.readTask(BigInt(taskId));
+        if (task.statusName !== "Assigned")
+          return blocked("submitResult", taskId, `task status is ${task.statusName}, expected Assigned`, "worker");
+        if (mode === "write" && !sameAddress(client!.account, task.worker))
+          return blocked("submitResult", taskId, "signer is not the assigned worker", "worker");
+        return runWrite(
           "submitResult",
           { taskId, result },
           async () => {
             const tx = await client!.submitResult(BigInt(taskId), result);
-            return { taskId, txHash: tx.hash };
+            return { taskId, txHash: tx.hash, executed: true };
           },
-          { taskId, actorRole: "worker" },
-        ),
+          { taskId, actorRole: "worker", amountMicro: task.amount },
+        );
+      },
       {
         name: "sic_submit_result",
         description:
-          "Submit the result text for a claimed SIC task. Starts the poster review window. Sends a transaction in write mode.",
+          "Submit the result text for a claimed SIC task. Assigned worker only; blocked fail-closed on wrong status or signer. Starts the poster review window. Sends a transaction in write mode.",
         schema: z.object({
           taskId: taskIdField,
           result: z.string().min(1).describe("The delivered result text."),
@@ -552,7 +720,7 @@ export function createSicToolsFromClients(args: {
         return runWrite("assignWorker", { taskId, worker: assignee }, async () => {
           const tx = await client!.assignWorker(BigInt(taskId), assignee);
           return { taskId, worker: assignee, txHash: tx.hash, executed: true };
-        }, { taskId, actorRole: "poster", details: { worker: assignee } });
+        }, { taskId, actorRole: "poster", amountMicro: task.amount, details: { worker: assignee } });
       },
       {
         name: "sic_assign_worker",
@@ -572,7 +740,7 @@ export function createSicToolsFromClients(args: {
         return runWrite("disputeTask", { taskId, reasonHash }, async () => {
           const tx = await client!.disputeTask(BigInt(taskId), reason);
           return { taskId, reasonHash, txHash: tx.hash, executed: true };
-        }, { taskId, actorRole, evidenceDigest: reasonHash, details: { evidenceUri: evidenceUri ?? null } });
+        }, { taskId, actorRole, evidenceDigest: reasonHash, amountMicro: task.amount, details: { evidenceUri: evidenceUri ?? null } });
       },
       {
         name: "sic_dispute_task",
@@ -604,7 +772,7 @@ export function createSicToolsFromClients(args: {
         return runWrite("resolveDispute", { taskId, workerShareBps, preview }, async () => {
           const tx = await client!.resolveDispute(BigInt(taskId), workerShareBps);
           return { taskId, workerShareBps, preview, txHash: tx.hash, executed: true };
-        }, { taskId, actorRole: "arbiter", evidenceDigest: task.disputeReasonHash, details: { workerShareBps, preview, evidenceUri: evidenceUri ?? null } });
+        }, { taskId, actorRole: "arbiter", evidenceDigest: task.disputeReasonHash, amountMicro: task.amount, details: { workerShareBps, preview, evidenceUri: evidenceUri ?? null } });
       },
       {
         name: "sic_resolve_dispute",
@@ -618,7 +786,19 @@ export function createSicToolsFromClients(args: {
     ),
   ];
 
-  return { tools: [...readTools, ...writeTools], reader, client, mode, auditTrail };
+  const allowedWriteTools =
+    roleProfile === null
+      ? writeTools
+      : writeTools.filter((t) => PROFILE_WRITE_TOOLS[roleProfile].has(t.name));
+  return {
+    tools: [...readTools, ...allowedWriteTools],
+    reader,
+    client,
+    mode,
+    auditTrail,
+    roleProfile,
+    maxTaskUsdc: maxTaskMicro === null ? null : formatMicroUsdc(maxTaskMicro),
+  };
 }
 
 /**
@@ -646,5 +826,9 @@ export async function createSicTools(options: SicToolsOptions): Promise<SicTools
     auditTrail: options.auditTrail,
     auditTrailPath: options.auditTrailPath,
     verificationPolicy: options.verificationPolicy,
+    roleProfile: options.roleProfile,
+    maxTaskUsdc: options.maxTaskUsdc,
+    confirmWrite: options.confirmWrite,
+    confirmTimeoutMs: options.confirmTimeoutMs,
   });
 }

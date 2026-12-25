@@ -32,4 +32,11 @@ export function describeSicTools(toolset: SicToolset): SicToolDescriptor[] {
 }
 
 export { createSicTools, createSicToolsFromClients } from "./tools.js";
-export type { SicToolset, SicToolsMode, SicToolsOptions } from "./tools.js";
+export type {
+  SicRoleProfile,
+  SicToolset,
+  SicToolsMode,
+  SicToolsOptions,
+  SicWriteConfirmationHook,
+  SicWriteConfirmationRequest,
+} from "./tools.js";

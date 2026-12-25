@@ -93,6 +93,45 @@ verifyAuditTrail(restored.records);              // { valid, checked, headHash, 
 
 Editing, deleting or reordering any record breaks verification. This is tamper-evidence, not tamper-proofing: anchor the exported JSONL or head hash somewhere the agent cannot rewrite for a stronger guarantee. The `sic_audit_trail` tool exposes the same export + verification to the agent itself.
 
+## Role profiles, spend cap, operator approval
+
+Safety is enforced at tool registration and before sending, not by
+prompt instructions:
+
+- `roleProfile: "poster" | "worker" | "arbiter" | "read-only"`
+  registers only that role's write tools (read tools always
+  register). A worker agent never receives `sic_accept_task`; a
+  poster never receives `sic_resolve_dispute`. Omitting the profile
+  keeps the 0.2.0 behavior (all write tools in dry-run/write mode).
+- `maxTaskUsdc: "25"` caps the per-task amount for post/fund,
+  accept/finalize, assign, claim, submit, dispute and resolve.
+  Above the cap the tool returns `{ blocked: true, executed: false }`,
+  sends nothing, and audits the rejection. Amounts are parsed
+  exactly to micro-USDC (BigInt), never float.
+- `confirmWrite: async (request) => boolean` is an operator approval
+  checkpoint before every real write (action, role, task id, amount).
+  False, an error, a non-boolean result, or a timeout
+  (`confirmTimeoutMs`, default 30000) all fail closed: nothing is
+  sent and the rejection is audited. Dry-run sends nothing, so it
+  does not ask.
+
+```ts
+const poster = await createSicTools({
+  rpcUrl, escrow, usdc, privateKey, mode: "write",
+  roleProfile: "poster",
+  maxTaskUsdc: "25",
+  confirmWrite: async ({ action, amountUsdc }) => askOperator(action, amountUsdc),
+});
+const worker = await createSicTools({
+  rpcUrl, escrow, usdc, privateKey: workerKey, mode: "write",
+  roleProfile: "worker", maxTaskUsdc: "25",
+});
+```
+
+Claim and submit are also gated fail-closed: claim requires status
+`Open` (duplicate claims block), submit requires status `Assigned`
+and the assigned worker as signer.
+
 ## Safety defaults
 
 - **Read-only by default.** `createSicTools(...)` registers only the 6 read tools. Write tools are not even registered.
@@ -109,7 +148,7 @@ npm install sic-escrow-langchain
 # plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, or ai
 ```
 
-`0.2.0` is live on npm as `latest`. Registry and clean-install
+`0.2.1` is live on npm as `latest`. Registry and clean-install
 verification for every public export:
 [docs/npm-release.md](docs/npm-release.md).
 
@@ -154,7 +193,7 @@ Requirements: Node.js 20+, git, and [Foundry](https://book.getfoundry.sh) (`anvi
 npm run demo
 ```
 
-The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs the agents through the tools: poster posts a 25 USDC task, worker lists open tasks, claims, submits, a tampered-result accept is blocked with nothing sent, then the verified accept settles; a second task goes dispute -> preview -> non-arbiter resolve blocked -> arbiter resolve at 60% worker share. It asserts exact balances at each step and exits non-zero if any assert fails. Verified output (tx hashes abbreviated, they differ per run):
+The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs two frameworks over the same core: a LangChain poster (poster role profile, 25 USDC spend cap, operator approval checkpoint before funding and before accepting) posts a 25 USDC task; a plain function-calling worker (worker role profile) lists open tasks, claims and submits; a tampered-result accept is blocked with nothing sent, then the verified accept settles. A second task goes dispute -> preview -> arbiter-profile resolve at 60% worker share (the poster toolset does not even register `sic_resolve_dispute`). It asserts exact balances at each step and exits non-zero if any assert fails. CI runs this exact command in the "Anvil demo" job on every push. Verified output (tx hashes abbreviated, they differ per run):
 
 ```text
 Chain 31337 (local Anvil), escrow 0xe7f1725e7734ce288f8367e1bb143e90bb3f0512, mock USDC 0x5fbdb2315678afecb367f032d93f642f64180aa3
@@ -198,7 +237,7 @@ Tx hashes are local Anvil hashes and differ per run (deadline timestamp). Balanc
 ## Tests
 
 ```bash
-npm test          # 25 behavior + adapter contract tests
+npm test          # 29 behavior + adapter contract tests
 npm run typecheck
 npm run build
 ```
@@ -208,11 +247,15 @@ npm run build
 Working now: all 16 tools (including assign/dispute/resolve with
 arbiter gating), verification-before-payout, hash-chained audit trail
 with optional file persistence, read-only/dry-run/write modes,
-mainnet gate, one-command Anvil demo (accept + dispute/resolve,
-exact balance asserts), recorded live-LLM LangGraph run, Base
-Sepolia run, multi-framework adapters (LangChain/LangGraph, OpenAI
-Agents, MCP, AI SDK, plain function calling) over one core, 25
-behavior + contract tests, CI.
+role profiles, per-task spend cap, operator approval hook, mainnet
+gate, one-command Anvil demo (two frameworks, accept +
+dispute/resolve, exact balance asserts, also run in CI), recorded
+live-LLM LangGraph run, Base Sepolia run, multi-framework adapters
+(LangChain/LangGraph, OpenAI Agents, MCP, AI SDK, plain function
+calling) over one core, 29 behavior + contract tests, CI.
+
+Acceptance checklist for bounty P1 (#111), mapped to evidence:
+[docs/acceptance-evidence.md](docs/acceptance-evidence.md).
 
 Known limits: no dedicated Coinbase AgentKit / Cloudflare Agents /
 Microsoft Agent Framework / Google A2A adapter yet (see Frameworks);

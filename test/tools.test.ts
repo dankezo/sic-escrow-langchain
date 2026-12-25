@@ -431,3 +431,125 @@ test("file-backed audit trail persists across restart and refuses tampering", ()
   writeFileSync(file, [JSON.stringify(tampered), ...lines.slice(1)].join("\n") + "\n");
   assert.throws(() => AuditTrail.openFile(file), /broken audit trail/);
 });
+
+test("role profiles register only least-privilege write tools", () => {
+  const names = (profile: "read-only" | "poster" | "worker" | "arbiter") =>
+    createSicToolsFromClients({
+      reader: mockReader(), client: mockClient([]), mode: "write", roleProfile: profile,
+    }).tools.map((t) => t.name);
+  assert.deepEqual(names("read-only"), [
+    "sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_preview_resolve", "sic_audit_trail",
+  ]);
+  assert.deepEqual(names("poster").slice(6), [
+    "sic_post_task", "sic_accept_task", "sic_refund_task", "sic_cancel_task",
+    "sic_finalize_task", "sic_assign_worker", "sic_dispute_task",
+  ]);
+  assert.deepEqual(names("worker").slice(6), ["sic_claim_task", "sic_submit_result", "sic_dispute_task"]);
+  assert.deepEqual(names("arbiter").slice(6), ["sic_resolve_dispute"]);
+  // Cross-role tools are absent, not merely discouraged in a prompt.
+  assert.ok(!names("worker").includes("sic_accept_task"));
+  assert.ok(!names("poster").includes("sic_claim_task"));
+  assert.ok(!names("arbiter").includes("sic_post_task"));
+  // Compatibility: no profile keeps all 16 tools.
+  assert.equal(createSicToolsFromClients({ reader: mockReader(), client: mockClient([]), mode: "write" }).tools.length, 16);
+});
+
+test("maxTaskUsdc blocks post and payout above cap with 0 tx and audit rejection", async () => {
+  const calls: string[] = [];
+  const toolset = createSicToolsFromClients({
+    reader: mockReader(31337, "Submitted"), client: mockClient(calls), mode: "write",
+    roleProfile: "poster", maxTaskUsdc: "10",
+  });
+  const posted = JSON.parse(await toolNamed(toolset, "sic_post_task").invoke({
+    amountUsdc: "25", deadlineHours: 24, spec: "too big",
+  }));
+  assert.equal(posted.blocked, true);
+  assert.match(posted.reason, /exceeds maxTaskUsdc 10 USDC/);
+  const accepted = JSON.parse(await toolNamed(toolset, "sic_accept_task").invoke({
+    taskId: "1", ...GOOD_EXPECTATIONS,
+  }));
+  assert.equal(accepted.blocked, true);
+  assert.match(accepted.reason, /exceeds maxTaskUsdc/);
+  assert.deepEqual(calls, [], "cap-blocked writes must not call the signing client");
+  assert.deepEqual(toolset.auditTrail.records.map((r) => r.decision), ["rejected", "verified", "rejected"]);
+  assert.equal(toolset.maxTaskUsdc, "10");
+  assert.throws(
+    () => createSicToolsFromClients({ reader: mockReader(), maxTaskUsdc: "1.1234567" }),
+    /Invalid USDC amount/,
+  );
+});
+
+test("confirmWrite approval: true executes, false/error/timeout send 0 tx and audit rejected", async () => {
+  const run = async (confirmWrite: never, confirmTimeoutMs = 1000) => {
+    const calls: string[] = [];
+    const toolset = createSicToolsFromClients({
+      reader: mockReader(), client: mockClient(calls), mode: "write",
+      roleProfile: "poster", confirmWrite, confirmTimeoutMs,
+    });
+    const out = JSON.parse(await toolNamed(toolset, "sic_post_task").invoke({
+      amountUsdc: "25", deadlineHours: 24, spec: "needs approval",
+    }));
+    return { calls, out, toolset };
+  };
+  const seen: string[] = [];
+  const ok = await run((async (req: { action: string; amountUsdc: string | null }) => {
+    seen.push(`${req.action}:${req.amountUsdc}`);
+    return true;
+  }) as never);
+  assert.equal(ok.out.dryRun, false);
+  assert.deepEqual(ok.calls, ["postTask"]);
+  assert.deepEqual(seen, ["postTask:25"]);
+
+  for (const hook of [
+    async () => false,
+    async () => { throw new Error("operator said no"); },
+    async () => "yes",
+  ]) {
+    const blockedRun = await run(hook as never);
+    assert.equal(blockedRun.out.blocked, true);
+    assert.equal(blockedRun.out.executed, false);
+    assert.deepEqual(blockedRun.calls, []);
+    assert.equal(blockedRun.toolset.auditTrail.records.at(-1)?.decision, "rejected");
+  }
+  const timedOut = await run((() => new Promise<boolean>(() => {})) as never, 10);
+  assert.equal(timedOut.out.blocked, true);
+  assert.match(timedOut.out.reason, /timed out/);
+  assert.deepEqual(timedOut.calls, []);
+});
+
+test("negative cases: duplicate claim, early accept, wrong worker submit, second payout", async () => {
+  // Duplicate claim: task already Assigned.
+  const claimCalls: string[] = [];
+  const worker = createSicToolsFromClients({
+    reader: mockReader(31337, "Assigned"), client: mockClient(claimCalls, "Assigned", WORKER),
+    mode: "write", roleProfile: "worker",
+  });
+  const dup = JSON.parse(await toolNamed(worker, "sic_claim_task").invoke({ taskId: "1" }));
+  assert.equal(dup.blocked, true);
+  assert.match(dup.reason, /expected Open/);
+  assert.deepEqual(claimCalls, []);
+
+  // Wrong worker submits.
+  const submitCalls: string[] = [];
+  const stranger = createSicToolsFromClients({
+    reader: mockReader(31337, "Assigned"), client: mockClient(submitCalls, "Assigned", POSTER),
+    mode: "write", roleProfile: "worker",
+  });
+  const wrongWorker = JSON.parse(await toolNamed(stranger, "sic_submit_result").invoke({ taskId: "1", result: RESULT }));
+  assert.equal(wrongWorker.blocked, true);
+  assert.match(wrongWorker.reason, /not the assigned worker/);
+  assert.deepEqual(submitCalls, []);
+
+  // Early accept (still Assigned) and second payout (already Accepted).
+  for (const status of ["Assigned", "Accepted"]) {
+    const calls: string[] = [];
+    const poster = createSicToolsFromClients({
+      reader: mockReader(31337, status), client: mockClient(calls, status, POSTER),
+      mode: "write", roleProfile: "poster",
+    });
+    const out = JSON.parse(await toolNamed(poster, "sic_accept_task").invoke({ taskId: "1", ...GOOD_EXPECTATIONS }));
+    assert.equal(out.blocked, true, status);
+    assert.equal(out.executed, false, status);
+    assert.deepEqual(calls, [], status);
+  }
+});
