@@ -1,13 +1,13 @@
 # Acceptance evidence manifest - sic-escrow #111
 
-Package: `sic-escrow-langchain@0.2.1`
+Package: `sic-escrow-langchain@0.3.0`
 Repository: https://github.com/dankezo/sic-escrow-langchain
 npm: https://www.npmjs.com/package/sic-escrow-langchain
 Issue: https://github.com/siccfo/sic-escrow/issues/111
 
 Each row maps one acceptance requirement to evidence a maintainer can
 re-check without trusting this document. Hashes are SHA-256 of the
-evidence files in this repository at the 0.2.1 release commit.
+evidence files in this repository at the 0.3.0 release commit.
 
 | # | Requirement | Status | Evidence |
 | --- | --- | --- | --- |
@@ -31,19 +31,28 @@ evidence files in this repository at the 0.2.1 release commit.
 - npm registry + clean-install verification for every public export:
   `docs/npm-release.md`,
   SHA-256 `4945cf8d438d1ef76e829c1381c33c86588d39f34fed88fe972c624241600c72`
-  (0.2.0 record; 0.2.1 verified the same way at publish time).
+  (0.2.0 record; later versions verified the same way at publish time).
 - Two frameworks in one demo over the same core: LangChain poster
   (role profile + spend cap + operator approval before fund/accept)
-  and plain function-calling worker, plus an arbiter-profile toolset
+  and LlamaIndex FunctionTool worker, plus an arbiter-profile toolset
   for dispute resolution. `examples/demo.ts`.
-- 29 behavior + adapter contract tests, including negative cases:
+- 31 behavior + adapter contract tests, including negative cases:
   duplicate claim, early accept, wrong-worker submit, second payout,
   cap exceeded, approval false/error/timeout. `npm test`.
 
 ## Known limits
 
 - No dedicated Coinbase AgentKit / Cloudflare Agents / Microsoft
-  Agent Framework / Google A2A adapter yet.
+  Agent Framework / Google A2A adapter yet. Microsoft's official JS
+  package `@microsoft/agent-framework@0.0.1-beta` does not import
+  (entry points at a missing `index.js`, checked 2026-12-25), so it
+  is not claimed.
 - Sepolia run used MockUSDC on a fresh testnet deployment, not
   Circle testnet USDC. Live-LLM run was local Anvil, not Sepolia.
 - SIC itself is unaudited and AI-reviewed only.
+- LlamaIndex.TS adapter (`./llamaindex`) with real FunctionTools;
+  Anvil demo worker runs through it. Evidence manifest
+  (`sic-evidence-manifest/v1`) gates accept/finalize on
+  chain/escrow/task/spec binding and exact SHA-256/size of every
+  delivered file; altered/missing/extra/wrong-task cases block in
+  tests with 0 tx sent.

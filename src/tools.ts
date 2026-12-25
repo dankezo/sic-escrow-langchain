@@ -193,6 +193,14 @@ const expectationFields = {
     .string()
     .optional()
     .describe("Off-chain evidence digest (0x + 64 hex), recorded in the audit trail."),
+  evidenceManifestJson: z
+    .string()
+    .optional()
+    .describe("Canonical sic-evidence-manifest/v1 JSON submitted as result text; bound to chain/escrow/task/spec and checked before payout."),
+  evidenceFiles: z
+    .array(z.object({ path: z.string(), content: z.string() }))
+    .optional()
+    .describe("Delivered evidence file contents; every SHA-256 and size must match the manifest, no missing or extra files."),
 };
 
 type ExpectationInput = {
@@ -205,6 +213,8 @@ type ExpectationInput = {
   expectedResultHash?: string;
   evidenceUri?: string;
   evidenceDigest?: string;
+  evidenceManifestJson?: string;
+  evidenceFiles?: { path: string; content: string }[];
 };
 
 function toExpectations(input: ExpectationInput): SubmissionExpectations {
@@ -220,6 +230,8 @@ function toExpectations(input: ExpectationInput): SubmissionExpectations {
     expectedResultHash: input.expectedResultHash,
     evidenceUri: input.evidenceUri,
     evidenceDigest: input.evidenceDigest,
+    evidenceManifestJson: input.evidenceManifestJson,
+    evidenceFiles: input.evidenceFiles,
   };
 }
 
@@ -276,7 +288,7 @@ export function createSicToolsFromClients(args: {
     actorRole: string,
   ): Promise<VerificationResult> {
     const task = await reader.readTask(BigInt(taskId));
-    const result = verifySubmission(task, toExpectations(input), verificationPolicy);
+    const result = verifySubmission(task, toExpectations(input), verificationPolicy, { chainId: reader.chainId, escrow: reader.escrow });
     auditTrail.append({
       action: "verifySubmission",
       decision: result.ok ? "verified" : "rejected",

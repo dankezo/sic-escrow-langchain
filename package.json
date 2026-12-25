@@ -5,7 +5,7 @@
     "sic-escrow-mcp": "^0.1.0",
     "zod": "^4.6.7"
   },
-  "description": "Multi-framework agent tools for the SIC USDC task escrow: LangChain/LangGraph, OpenAI Agents, MCP, AI SDK and plain function calling over one safety-gated core. Read-only by default, verification before payout, hash-chained audit trail.",
+  "description": "Multi-framework agent tools for the SIC USDC task escrow: LangChain/LangGraph, OpenAI Agents, MCP, AI SDK, LlamaIndex and plain function calling over one safety-gated core. Read-only by default, verification before payout, evidence manifests, hash-chained audit trail.",
   "devDependencies": {
     "@langchain/langgraph": "^1.8.1",
     "@langchain/openai": "^1.9.1",
@@ -13,6 +13,7 @@
     "@openai/agents": "^0.25.0",
     "@types/node": "^22.19.0",
     "ai": "^7.1.20",
+    "llamaindex": "^0.12.1",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3"
   },
@@ -44,7 +45,11 @@
       "import": "./dist/adapters/plain.js",
       "types": "./dist/adapters/plain.d.ts"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./llamaindex": {
+      "import": "./dist/adapters/llamaindex.js",
+      "types": "./dist/adapters/llamaindex.d.ts"
+    }
   },
   "files": [
     "dist",
@@ -66,7 +71,8 @@
     "multi-framework",
     "openai-agents",
     "sic-escrow",
-    "usdc"
+    "usdc",
+    "llamaindex"
   ],
   "license": "MIT",
   "main": "dist/index.js",
@@ -84,12 +90,13 @@
   },
   "type": "module",
   "types": "dist/index.d.ts",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "peerDependencies": {
     "@langchain/core": "^1.5.6",
-    "@openai/agents": "^0.25.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "ai": "^7.1.20"
+    "@openai/agents": "^0.25.0",
+    "ai": "^7.1.20",
+    "llamaindex": "^0.12.1"
   },
   "peerDependenciesMeta": {
     "@langchain/core": {
@@ -102,6 +109,9 @@
       "optional": true
     },
     "ai": {
+      "optional": true
+    },
+    "llamaindex": {
       "optional": true
     }
   }

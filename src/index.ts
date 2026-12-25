@@ -31,3 +31,14 @@ export {
   type VerificationPolicy,
   type VerificationResult,
 } from "./verification.js";
+export {
+  EVIDENCE_MANIFEST_SCHEMA,
+  buildEvidenceManifest,
+  sha256Hex,
+  verifyEvidenceManifest,
+  type EvidenceFileInput,
+  type EvidenceManifest,
+  type EvidenceManifestContext,
+  type EvidenceManifestFile,
+  type EvidenceManifestResult,
+} from "./evidence-manifest.js";

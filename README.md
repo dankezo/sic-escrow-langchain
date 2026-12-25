@@ -42,6 +42,7 @@ Adapter packages are optional peers: install only the one you use.
 | OpenAI Agents SDK (TS) | `sic-escrow-langchain/openai-agents` | Contract tests: read-only list, dry-run 0 tx, blocked accept audited |
 | MCP server | `sic-escrow-langchain/mcp` | Real MCP client over InMemoryTransport: list 16 tools, call quote, blocked accept |
 | Vercel AI SDK | `sic-escrow-langchain/ai-sdk` | Contract tests: ToolSet execute quote, blocked accept sends nothing |
+| LlamaIndex.TS | `sic-escrow-langchain/llamaindex` | Real FunctionTools; Anvil demo worker + contract tests (read-only list, quote, blocked accept) |
 | Plain function calling | `sic-escrow-langchain/plain` | OpenAI-compatible tools array + executor, contract tests |
 | Core descriptors | `sic-escrow-langchain/core` | Name/description/JSON Schema/invoke for custom runtimes |
 
@@ -62,6 +63,10 @@ Framework and Google A2A have no dedicated adapter here yet. The AI
 SDK adapter uses the tool shape Cloudflare Agents builds on, and the
 plain adapter covers any OpenAI-compatible function-calling runtime,
 but neither is presented as a tested AgentKit/Cloudflare integration.
+Microsoft's official JavaScript package
+(`@microsoft/agent-framework@0.0.1-beta`, checked 2026-12-25) does
+not import: its package entry points at a missing `index.js`, so no
+Microsoft adapter is claimed until that package is usable.
 
 ## Verification before payout
 
@@ -73,6 +78,21 @@ Payout actions (`sic_accept_task`, `sic_finalize_task`) never send a transaction
 - an evidence anchor is required by default: no `expectedResult` and no `expectedResultHash` means no payout. `verificationPolicy: { requireEvidenceUri: true }` can also require an `evidenceUri`.
 
 On any mismatch the tool returns `{ blocked: true, executed: false, verification: { failures: [...] } }` and sends nothing. `sic_verify_submission` runs the same checks read-only so an agent can pre-flight a payout.
+
+## Evidence manifest before payout
+
+For file deliverables, the worker can submit a canonical
+`sic-evidence-manifest/v1` JSON as the result text
+(`buildEvidenceManifest`): it binds chain id, escrow, task id and
+spec hash to each delivered file's path, SHA-256 and byte size, so
+`hashPayload(manifestJson)` is the on-chain `resultHash`. The poster
+then passes `evidenceManifestJson` plus `evidenceFiles`
+(`{path, content}`) to `sic_verify_submission`, `sic_accept_task` or
+`sic_finalize_task`. Verification re-hashes every delivered file and
+blocks payout fail-closed on a manifest bound to another
+chain/escrow/task/spec, or on missing, extra, duplicated,
+unsafe-pathed or altered files. This proves delivered bytes match
+the submission; it is not a quality guarantee about the contents.
 
 ## Audit trail
 
@@ -145,10 +165,10 @@ and the assigned worker as signer.
 
 ```bash
 npm install sic-escrow-langchain
-# plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, or ai
+# plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, ai, or llamaindex
 ```
 
-`0.2.1` is live on npm as `latest`. Registry and clean-install
+`0.3.0` is live on npm as `latest`. Registry and clean-install
 verification for every public export:
 [docs/npm-release.md](docs/npm-release.md).
 
@@ -193,7 +213,7 @@ Requirements: Node.js 20+, git, and [Foundry](https://book.getfoundry.sh) (`anvi
 npm run demo
 ```
 
-The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs two frameworks over the same core: a LangChain poster (poster role profile, 25 USDC spend cap, operator approval checkpoint before funding and before accepting) posts a 25 USDC task; a plain function-calling worker (worker role profile) lists open tasks, claims and submits; a tampered-result accept is blocked with nothing sent, then the verified accept settles. A second task goes dispute -> preview -> arbiter-profile resolve at 60% worker share (the poster toolset does not even register `sic_resolve_dispute`). It asserts exact balances at each step and exits non-zero if any assert fails. CI runs this exact command in the "Anvil demo" job on every push. Verified output (tx hashes abbreviated, they differ per run):
+The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs two frameworks over the same core: a LangChain poster (poster role profile, 25 USDC spend cap, operator approval checkpoint before funding and before accepting) posts a 25 USDC task; a LlamaIndex FunctionTool worker (worker role profile) lists open tasks, claims and submits; a tampered-result accept is blocked with nothing sent, then the verified accept settles. A second task goes dispute -> preview -> arbiter-profile resolve at 60% worker share (the poster toolset does not even register `sic_resolve_dispute`). It asserts exact balances at each step and exits non-zero if any assert fails. CI runs this exact command in the "Anvil demo" job on every push. Verified output (tx hashes abbreviated, they differ per run):
 
 ```text
 Chain 31337 (local Anvil), escrow 0xe7f1725e7734ce288f8367e1bb143e90bb3f0512, mock USDC 0x5fbdb2315678afecb367f032d93f642f64180aa3

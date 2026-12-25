@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 - 2026-12-25
+
+- LlamaIndex.TS adapter (`./llamaindex`, optional peer): real
+  FunctionTools over the same safety-gated core; the Anvil demo
+  worker now runs through it.
+- Evidence manifest (`sic-evidence-manifest/v1`):
+  `buildEvidenceManifest` / `verifyEvidenceManifest`, and
+  `evidenceManifestJson` + `evidenceFiles` on verify/accept/finalize
+  gate payout on chain/escrow/task/spec binding plus exact SHA-256
+  and size of every delivered file (missing/extra/duplicate/unsafe
+  path/altered file blocks, sends nothing).
+- 31 behavior + adapter contract tests.
+- Microsoft Agent Framework JS not claimed: official
+  `@microsoft/agent-framework@0.0.1-beta` entry points at a missing
+  `index.js` and does not import (checked 2026-12-25).
+
 ## 0.2.1 - 2026-12-25
 
 - Role profiles: `roleProfile: "poster" | "worker" | "arbiter" |

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createSicTools, formatMicroUsdc, type SicToolset } from "../src/index.js";
-import { toPlainFunctionTools } from "../src/adapters/plain.js";
+import { toLlamaIndexTools } from "../src/adapters/llamaindex.js";
 
 /**
  * Two-agent SIC demo driven entirely through the LangChain tools.
@@ -95,10 +95,13 @@ async function main(): Promise<void> {
     maxTaskUsdc: "25",
   });
   // Second framework over the same core: the worker agent speaks
-  // plain OpenAI-compatible function calling, the poster LangChain.
-  const workerPlain = toPlainFunctionTools(workerTools);
-  const invokePlain = async (name: string, input: Record<string, unknown>) =>
-    JSON.parse(await workerPlain.execute(name, input));
+  // LlamaIndex FunctionTool, the poster LangChain.
+  const workerLlama = toLlamaIndexTools(workerTools);
+  const invokePlain = async (name: string, input: Record<string, unknown>) => {
+    const found = workerLlama.find((t) => t.metadata.name === name);
+    assert.ok(found, `LlamaIndex tool ${name} registered`);
+    return JSON.parse(String(await found.call(input)));
+  };
   // A third, read-only toolset proves the default safety posture.
   const readOnlyTools = await createSicTools({ rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC! });
   assert.deepEqual(
@@ -231,7 +234,7 @@ async function main(): Promise<void> {
   console.log(`sic_read_task        task ${resolvedTask.taskId} status=${resolvedTask.status}`);
   assert.ok(approvals.includes("postTask") && approvals.includes("acceptTask"), "approval checkpoints before fund and accept");
   console.log(`operator approvals   ${approvals.join(", ")}`);
-  console.log("DEMO OK: LangChain poster + plain-function-calling worker + arbiter profile; accept and dispute/resolve settled with exact balance asserts.");
+  console.log("DEMO OK: LangChain poster + LlamaIndex worker + arbiter profile; accept and dispute/resolve settled with exact balance asserts.");
 }
 
 main().catch((error) => {

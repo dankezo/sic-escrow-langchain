@@ -1,4 +1,9 @@
 import { hashPayload, type TaskView } from "sic-escrow-mcp";
+import {
+  verifyEvidenceManifest,
+  type EvidenceFileInput,
+  type EvidenceManifestContext,
+} from "./evidence-manifest.js";
 
 /**
  * Fail-closed verification of a submitted SIC task before any payout
@@ -28,6 +33,10 @@ export type SubmissionExpectations = {
   evidenceUri?: string;
   /** Off-chain evidence digest (0x + 64 hex), recorded in audit. */
   evidenceDigest?: string;
+  /** Canonical evidence manifest JSON submitted as the result text. */
+  evidenceManifestJson?: string;
+  /** Delivered file contents checked against the manifest. */
+  evidenceFiles?: EvidenceFileInput[];
 };
 
 export type VerificationPolicy = {
@@ -67,6 +76,7 @@ export function verifySubmission(
   task: TaskView,
   expectations: SubmissionExpectations = {},
   policy: VerificationPolicy = {},
+  manifestContext?: Omit<EvidenceManifestContext, "taskId" | "specHash">,
 ): VerificationResult {
   const checks: VerificationCheck[] = [];
   const check = (name: string, ok: boolean, detail: string) => {
@@ -126,7 +136,8 @@ export function verifySubmission(
   }
 
   const hasResultAnchor =
-    expectations.expectedResult !== undefined || expectations.expectedResultHash !== undefined;
+    expectations.expectedResult !== undefined || expectations.expectedResultHash !== undefined ||
+    expectations.evidenceManifestJson !== undefined;
   if (expectations.expectedResult !== undefined) {
     const resultHash = hashPayload(expectations.expectedResult);
     check(
@@ -153,7 +164,7 @@ export function verifySubmission(
       hasResultAnchor,
       hasResultAnchor
         ? "expected result anchor supplied"
-        : "supply expectedResult text or expectedResultHash before payout",
+        : "supply expectedResult, expectedResultHash or evidenceManifestJson before payout",
     );
   }
   if (policy.requireEvidenceUri) {
@@ -162,6 +173,28 @@ export function verifySubmission(
       Boolean(expectations.evidenceUri?.trim()),
       expectations.evidenceUri ? `evidenceUri ${expectations.evidenceUri}` : "evidenceUri missing",
     );
+  }
+  if (expectations.evidenceManifestJson !== undefined) {
+    const manifestHash = hashPayload(expectations.evidenceManifestJson);
+    check(
+      "evidence-manifest-result-hash",
+      manifestHash.toLowerCase() === task.resultHash.toLowerCase(),
+      `manifest hash ${manifestHash}, on-chain ${task.resultHash}`,
+    );
+    if (!manifestContext) {
+      check("evidence-manifest-context", false, "chain/escrow context required for manifest verification");
+    } else if (!expectations.evidenceFiles) {
+      check("evidence-files-present", false, "delivered evidenceFiles required with evidenceManifestJson");
+    } else {
+      const manifest = verifyEvidenceManifest(expectations.evidenceManifestJson, expectations.evidenceFiles, {
+        ...manifestContext,
+        taskId: task.id.toString(),
+        specHash: task.specHash,
+      });
+      for (const c of manifest.checks) check(c.name, c.ok, c.detail);
+    }
+  } else if (expectations.evidenceFiles !== undefined) {
+    check("evidence-manifest-present", false, "evidenceManifestJson required with evidenceFiles");
   }
   if (expectations.evidenceDigest !== undefined) {
     check(

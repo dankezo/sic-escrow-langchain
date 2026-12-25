@@ -134,3 +134,57 @@ test("MCP adapter: real client lists tools, calls quote, blocked accept audited"
   await mcpClient.close();
   await server.close();
 });
+
+import { toLlamaIndexTools } from "../src/adapters/llamaindex.js";
+import { buildEvidenceManifest } from "../src/evidence-manifest.js";
+
+test("LlamaIndex adapter: real FunctionTools, read-only list, quote + blocked accept", async () => {
+  const readOnly = toLlamaIndexTools(createSicToolsFromClients({ reader: reader() }));
+  assert.deepEqual(readOnly.map((t) => t.metadata.name), READ_ONLY);
+  const calls: string[] = [];
+  const toolset = createSicToolsFromClients({ reader: reader(), client: client(calls), mode: "write", roleProfile: "poster", maxTaskUsdc: "25", confirmWrite: async () => true });
+  const tools = toLlamaIndexTools(toolset);
+  assert.equal(tools.length, 13); // 6 read + 7 poster write
+  const quote = JSON.parse(String(await tools.find((t) => t.metadata.name === "sic_quote")!.call({ amountUsdc: "25" })));
+  assert.equal(quote.workerNetUsdc, "24.875");
+  const blocked = JSON.parse(String(await tools.find((t) => t.metadata.name === "sic_accept_task")!.call(TAMPERED_ACCEPT)));
+  assert.equal(blocked.blocked, true);
+  assert.deepEqual(calls, []);
+});
+
+test("evidence manifest gates payout: exact files pass, altered/missing/extra/wrong-task block", async () => {
+  const files = [
+    { path: "report.md", content: "# Report\nSIC locks USDC.\n" },
+    { path: "data/result.json", content: "{\"ok\":true}\n" },
+  ];
+  const { manifestJson } = buildEvidenceManifest(
+    { chainId: 31337, escrow: POSTER, taskId: "1", specHash: hashPayload(SPEC) }, files,
+  );
+  // Reader whose on-chain resultHash is the manifest hash.
+  const manifestReader = (): SicReader => {
+    const base = reader();
+    return { ...base, readTask: async (id) => ({ ...task(id, "Submitted"), resultHash: hashPayload(manifestJson) }) };
+  };
+  const calls: string[] = [];
+  const toolset = createSicToolsFromClients({ reader: manifestReader(), client: client(calls), mode: "write" });
+  const accept = toolset.tools.find((t) => t.name === "sic_accept_task")!;
+  const base = { taskId: "1", expectedPoster: POSTER, expectedWorker: WORKER, expectedAmountUsdc: "25", expectedSpec: SPEC, evidenceManifestJson: manifestJson };
+  const altered = JSON.parse(String(await accept.invoke({ ...base, evidenceFiles: [{ path: "report.md", content: "tampered" }, files[1]] })));
+  assert.equal(altered.blocked, true);
+  assert.match(altered.verification.failures.join(" "), /delivered-sha256:report\.md/);
+  const missing = JSON.parse(String(await accept.invoke({ ...base, evidenceFiles: [files[0]] })));
+  assert.equal(missing.blocked, true);
+  const extra = JSON.parse(String(await accept.invoke({ ...base, evidenceFiles: [...files, { path: "extra.txt", content: "x" }] })));
+  assert.equal(extra.blocked, true);
+  assert.deepEqual(calls, []);
+  const ok = JSON.parse(String(await accept.invoke({ ...base, evidenceFiles: files })));
+  assert.equal(ok.executed, true);
+  assert.deepEqual(calls, ["acceptTask"]);
+  // Manifest bound to another task blocks even with exact files.
+  const wrong = buildEvidenceManifest({ chainId: 31337, escrow: POSTER, taskId: "2", specHash: hashPayload(SPEC) }, files);
+  const wrongReader = { ...manifestReader(), readTask: async (id: bigint) => ({ ...task(id, "Submitted"), resultHash: hashPayload(wrong.manifestJson) }) };
+  const toolset2 = createSicToolsFromClients({ reader: wrongReader, client: client(calls), mode: "write" });
+  const blocked2 = JSON.parse(String(await toolset2.tools.find((t) => t.name === "sic_accept_task")!.invoke({ ...base, evidenceManifestJson: wrong.manifestJson, evidenceFiles: files })));
+  assert.equal(blocked2.blocked, true);
+  assert.match(blocked2.verification.failures.join(" "), /manifest-task/);
+});
