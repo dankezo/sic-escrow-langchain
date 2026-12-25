@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { hashPayload, type SicClient, type SicReader, type TaskView } from "sic-escrow-mcp";
 import {
@@ -12,6 +15,7 @@ import { verifySubmission } from "../src/verification.js";
 
 const POSTER = "0x90F79bf6EB2c4f870365E785982E1f101E93b906" as const;
 const WORKER = "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65" as const;
+const ARBITER = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" as const;
 const HASH = `0x${"ab".repeat(32)}` as const;
 const SPEC = "Write a two-sentence status report on the SIC escrow.";
 const RESULT = "SIC locks USDC until the poster accepts.";
@@ -26,7 +30,7 @@ function task(id: bigint, statusName: string): TaskView {
     postedAt: 1_700_000_000n,
     submittedAt: statusName === "Submitted" ? 1_700_100_000n : 0n,
     feeBpsSnapshot: 50,
-    status: statusName === "Open" ? 1 : statusName === "Submitted" ? 3 : 5,
+    status: { Open: 1, Assigned: 2, Submitted: 3, Disputed: 4 }[statusName] ?? 5,
     statusName,
     specHash: hashPayload(SPEC),
     resultHash: hashPayload(RESULT),
@@ -39,9 +43,12 @@ function mockReader(chainId = 31337, taskStatus = "Open"): SicReader {
     chainId,
     escrow: POSTER,
     usdc: WORKER,
-    readConfig: async () => {
-      throw new Error("not used");
-    },
+    readConfig: async () => ({
+      chainId, usdc: WORKER, escrow: POSTER, feeRecipient: ARBITER, arbiter: ARBITER,
+      feeBps: 50, maxFeeBps: 100, reviewWindow: 86400n, newTasksPaused: false,
+      nextTaskId: 3n, totalEscrowed: 0n, version: "test", maxTaskAmount: 100_000_000n,
+      maxTotalEscrowed: 1_000_000_000n, mainnetEnabled: false,
+    }),
     readTask: async (id) => task(id, taskStatus),
     listTasks: async () => [task(1n, "Open"), task(2n, "Accepted")],
     balanceOf: async () => 0n,
@@ -55,11 +62,15 @@ function mockReader(chainId = 31337, taskStatus = "Open"): SicReader {
       return { fee, workerNet: amount - fee };
     },
     previewRelease: async () => ({ workerNet: 0n, fee: 0n, posterRefund: 0n }),
-    previewResolve: async () => ({ workerNet: 0n, fee: 0n, posterRefund: 0n, workerGross: 0n }),
+    previewResolve: async (_id, bps) => {
+      const workerGross = (25_000_000n * BigInt(bps)) / 10_000n;
+      const fee = (workerGross * 50n) / 10_000n;
+      return { workerGross, fee, workerNet: workerGross - fee, posterRefund: 25_000_000n - workerGross };
+    },
   };
 }
 
-function mockClient(calls: string[], taskStatus = "Submitted"): SicClient {
+function mockClient(calls: string[], taskStatus = "Submitted", account: typeof POSTER | typeof WORKER | typeof ARBITER = POSTER): SicClient {
   const reader = mockReader(31337, taskStatus);
   const tx = async (name: string) => {
     calls.push(name);
@@ -67,7 +78,7 @@ function mockClient(calls: string[], taskStatus = "Submitted"): SicClient {
   };
   return {
     ...reader,
-    account: POSTER,
+    account,
     postTask: async () => {
       calls.push("postTask");
       return { hash: HASH, taskId: 7n };
@@ -119,7 +130,7 @@ test("read-only is the default and registers no write tools", () => {
   assert.equal(toolset.mode, "read-only");
   assert.deepEqual(
     toolset.tools.map((t) => t.name),
-    ["sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_audit_trail"],
+    ["sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_preview_resolve", "sic_audit_trail"],
   );
 });
 
@@ -146,7 +157,7 @@ test("dry-run registers write tools but sends nothing", async () => {
     client: mockClient(calls),
     mode: "dry-run",
   });
-  assert.equal(toolset.tools.length, 12);
+  assert.equal(toolset.tools.length, 16);
   const out = JSON.parse(
     await toolNamed(toolset, "sic_post_task").invoke({
       amountUsdc: "25",
@@ -337,4 +348,86 @@ test("verify and audit tools work read-only and record the decision", async () =
   assert.equal(audit.valid, true);
   assert.equal(audit.checked, 1);
   assert.equal(audit.records[0].action, "verifySubmission");
+});
+
+test("preview resolve returns exact split math read-only", async () => {
+  const toolset = createSicToolsFromClients({ reader: mockReader(31337, "Disputed") });
+  const out = JSON.parse(await toolNamed(toolset, "sic_preview_resolve").invoke({ taskId: "1", workerShareBps: 6000 }));
+  assert.deepEqual(out, { taskId: "1", workerShareBps: 6000, workerGrossUsdc: "15", workerNetUsdc: "14.925", feeUsdc: "0.075", posterRefundUsdc: "10" });
+});
+
+test("dispute calls SDK for poster/worker and blocks strangers and wrong status", async () => {
+  const calls: string[] = [];
+  const poster = createSicToolsFromClients({ reader: mockReader(31337, "Submitted"), client: mockClient(calls, "Submitted", POSTER), mode: "write" });
+  const disputed = JSON.parse(await toolNamed(poster, "sic_dispute_task").invoke({ taskId: "1", reason: "result does not match spec" }));
+  assert.equal(disputed.executed, true);
+  assert.equal(disputed.reasonHash, hashPayload("result does not match spec"));
+  assert.deepEqual(calls, ["disputeTask"]);
+  assert.equal(poster.auditTrail.records.at(-1)?.evidenceDigest, disputed.reasonHash);
+
+  const strangerCalls: string[] = [];
+  const stranger = createSicToolsFromClients({ reader: mockReader(31337, "Submitted"), client: mockClient(strangerCalls, "Submitted", ARBITER), mode: "write" });
+  const blocked = JSON.parse(await toolNamed(stranger, "sic_dispute_task").invoke({ taskId: "1", reason: "x" }));
+  assert.equal(blocked.blocked, true);
+  assert.deepEqual(strangerCalls, []);
+
+  const wrongStatus = createSicToolsFromClients({ reader: mockReader(31337, "Open"), client: mockClient([], "Open", POSTER), mode: "write" });
+  const blocked2 = JSON.parse(await toolNamed(wrongStatus, "sic_dispute_task").invoke({ taskId: "1", reason: "x" }));
+  assert.equal(blocked2.blocked, true);
+  assert.match(blocked2.reason, /expected Submitted/);
+});
+
+test("resolve is arbiter-only, previews split, and blocks wrong status", async () => {
+  const calls: string[] = [];
+  const arbiter = createSicToolsFromClients({ reader: mockReader(31337, "Disputed"), client: mockClient(calls, "Disputed", ARBITER), mode: "write" });
+  const resolved = JSON.parse(await toolNamed(arbiter, "sic_resolve_dispute").invoke({ taskId: "1", workerShareBps: 6000 }));
+  assert.equal(resolved.executed, true);
+  assert.equal(resolved.preview.workerNetUsdc, "14.925");
+  assert.equal(resolved.preview.posterRefundUsdc, "10");
+  assert.deepEqual(calls, ["resolveDispute"]);
+  assert.equal(arbiter.auditTrail.records.at(-1)?.actorRole, "arbiter");
+
+  const posterCalls: string[] = [];
+  const poster = createSicToolsFromClients({ reader: mockReader(31337, "Disputed"), client: mockClient(posterCalls, "Disputed", POSTER), mode: "write" });
+  const blocked = JSON.parse(await toolNamed(poster, "sic_resolve_dispute").invoke({ taskId: "1", workerShareBps: 6000 }));
+  assert.equal(blocked.blocked, true);
+  assert.match(blocked.reason, /not the escrow arbiter/);
+  assert.deepEqual(posterCalls, []);
+
+  const submitted = createSicToolsFromClients({ reader: mockReader(31337, "Submitted"), client: mockClient([], "Submitted", ARBITER), mode: "write" });
+  const blocked2 = JSON.parse(await toolNamed(submitted, "sic_resolve_dispute").invoke({ taskId: "1", workerShareBps: 6000 }));
+  assert.equal(blocked2.blocked, true);
+  assert.match(blocked2.reason, /expected Disputed/);
+});
+
+test("assign worker is poster-only on open tasks; dry-run dispute/resolve send nothing", async () => {
+  const calls: string[] = [];
+  const poster = createSicToolsFromClients({ reader: mockReader(31337, "Open"), client: mockClient(calls, "Open", POSTER), mode: "write" });
+  const assigned = JSON.parse(await toolNamed(poster, "sic_assign_worker").invoke({ taskId: "1", worker: WORKER }));
+  assert.equal(assigned.executed, true);
+  assert.deepEqual(calls, ["assignWorker"]);
+
+  const dryCalls: string[] = [];
+  const dry = createSicToolsFromClients({ reader: mockReader(31337, "Disputed"), client: mockClient(dryCalls, "Disputed", ARBITER), mode: "dry-run" });
+  const out = JSON.parse(await toolNamed(dry, "sic_resolve_dispute").invoke({ taskId: "1", workerShareBps: 5000 }));
+  assert.equal(out.dryRun, true);
+  assert.deepEqual(dryCalls, []);
+});
+
+test("file-backed audit trail persists across restart and refuses tampering", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sic-audit-"));
+  const file = join(dir, "audit.jsonl");
+  const first = AuditTrail.openFile(file);
+  first.append({ action: "disputeTask", decision: "executed", taskId: "1", actorRole: "poster" });
+  first.append({ action: "resolveDispute", decision: "executed", taskId: "1", actorRole: "arbiter" });
+  const reopened = AuditTrail.openFile(file);
+  assert.equal(reopened.records.length, 2);
+  assert.equal(reopened.headHash, first.headHash);
+  reopened.append({ action: "refundTask", decision: "dry-run", taskId: "2", actorRole: "poster" });
+  assert.equal(AuditTrail.openFile(file).verify().valid, true);
+  const lines = readFileSync(file, "utf8").trim().split("\n");
+  const tampered = JSON.parse(lines[0]);
+  tampered.decision = "rejected";
+  writeFileSync(file, [JSON.stringify(tampered), ...lines.slice(1)].join("\n") + "\n");
+  assert.throws(() => AuditTrail.openFile(file), /broken audit trail/);
 });

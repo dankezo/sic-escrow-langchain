@@ -29,6 +29,11 @@ const WORKER = {
   privateKey: "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
 } as const;
 const TREASURY = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" as const;
+// Public Anvil account #2, the immutable arbiter in DeployLocal.
+const ARBITER = {
+  address: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+  privateKey: "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+} as const;
 
 const TASK_AMOUNT_USDC = "25";
 const EXPECTED_FEE = 125_000n; // 0.50% of 25 USDC, in micro-USDC
@@ -80,7 +85,7 @@ async function main(): Promise<void> {
   const readOnlyTools = await createSicTools({ rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC! });
   assert.deepEqual(
     readOnlyTools.tools.map((t) => t.name),
-    ["sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_audit_trail"],
+    ["sic_quote", "sic_list_tasks", "sic_read_task", "sic_verify_submission", "sic_preview_resolve", "sic_audit_trail"],
     "read-only default registers no write tools",
   );
   console.log(`Chain ${chainId} (local Anvil), escrow ${ESCROW}, mock USDC ${USDC}`);
@@ -165,7 +170,48 @@ async function main(): Promise<void> {
   const finalTask = await invoke(readOnlyTools, "sic_read_task", { taskId: posted.taskId });
   assert.equal(finalTask.status, "Accepted");
   console.log(`sic_read_task        task ${finalTask.taskId} status=${finalTask.status}`);
-  console.log("DEMO OK: post -> claim -> submit -> accept settled with exact balance asserts.");
+  // Second task: dispute -> preview -> arbiter resolve at 60% worker share.
+  const arbiterTools = await createSicTools({
+    rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC!,
+    privateKey: ARBITER.privateKey, mode: "write",
+  });
+  const beforeDispute = await balances(posterTools);
+  const posted2 = await invoke(posterTools, "sic_post_task", {
+    amountUsdc: TASK_AMOUNT_USDC, deadlineHours: 24,
+    spec: "Write a two-sentence status report on the SIC escrow.",
+  });
+  await invoke(workerTools, "sic_claim_task", { taskId: posted2.taskId });
+  await invoke(workerTools, "sic_submit_result", { taskId: posted2.taskId, result: "partial draft" });
+  const disputed = await invoke(posterTools, "sic_dispute_task", {
+    taskId: posted2.taskId, reason: "result is a partial draft, not the spec",
+  });
+  assert.equal(disputed.executed, true);
+  console.log(`sic_dispute_task     tx=${disputed.txHash} reasonHash=${disputed.reasonHash.slice(0, 18)}...`);
+  const preview = await invoke(readOnlyTools, "sic_preview_resolve", {
+    taskId: posted2.taskId, workerShareBps: 6000,
+  });
+  assert.equal(preview.workerNetUsdc, "14.925");
+  assert.equal(preview.posterRefundUsdc, "10");
+  console.log(`sic_preview_resolve  workerNet=${preview.workerNetUsdc} fee=${preview.feeUsdc} posterRefund=${preview.posterRefundUsdc}`);
+  const strangerResolve = await invoke(posterTools, "sic_resolve_dispute", {
+    taskId: posted2.taskId, workerShareBps: 6000,
+  });
+  assert.equal(strangerResolve.blocked, true, "non-arbiter resolve blocked");
+  console.log(`sic_resolve_dispute  BLOCKED for non-arbiter (${strangerResolve.reason})`);
+  const resolved = await invoke(arbiterTools, "sic_resolve_dispute", {
+    taskId: posted2.taskId, workerShareBps: 6000,
+  });
+  assert.equal(resolved.executed, true);
+  console.log(`sic_resolve_dispute  tx=${resolved.txHash} (arbiter, 6000 bps)`);
+  const afterDispute = await balances(posterTools);
+  printBalances("After resolve", afterDispute);
+  assert.equal(afterDispute.worker - beforeDispute.worker, 14_925_000n, "worker net 14.925");
+  assert.equal(afterDispute.treasury - beforeDispute.treasury, 75_000n, "fee 0.075");
+  assert.equal(beforeDispute.poster - afterDispute.poster, 15_000_000n, "poster net spend 15 (25 locked, 10 refunded)");
+  const resolvedTask = await invoke(readOnlyTools, "sic_read_task", { taskId: posted2.taskId });
+  assert.equal(resolvedTask.status, "Resolved");
+  console.log(`sic_read_task        task ${resolvedTask.taskId} status=${resolvedTask.status}`);
+  console.log("DEMO OK: accept path + dispute/resolve path settled with exact balance asserts.");
 }
 
 main().catch((error) => {

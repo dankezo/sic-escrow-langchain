@@ -18,6 +18,7 @@ export {
   type AuditAppendInput,
   type AuditDecision,
   type AuditRecord,
+  type AuditTrailOptions,
   type AuditVerification,
 } from "./audit.js";
 export {

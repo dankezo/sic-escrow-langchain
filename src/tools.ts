@@ -4,6 +4,7 @@ import {
   asAddress,
   createSicClient,
   createSicReader,
+  hashPayload,
   type SicClient,
   type SicReader,
   type TaskView,
@@ -40,6 +41,8 @@ export type SicToolsOptions = {
   allowMainnet?: boolean;
   /** Shared audit trail; a fresh in-memory one is created if omitted. */
   auditTrail?: AuditTrail;
+  /** JSONL file for a persistent audit trail (ignored if auditTrail is given). */
+  auditTrailPath?: string;
   /** Payout verification policy. Evidence anchor required by default. */
   verificationPolicy?: VerificationPolicy;
 };
@@ -96,6 +99,7 @@ function taskToJson(task: TaskView): Record<string, unknown> {
     feeBpsSnapshot: task.feeBpsSnapshot,
     specHash: task.specHash,
     resultHash: task.resultHash,
+    disputeReasonHash: task.disputeReasonHash,
   };
 }
 
@@ -182,6 +186,7 @@ export function createSicToolsFromClients(args: {
   mode?: SicToolsMode;
   allowMainnet?: boolean;
   auditTrail?: AuditTrail;
+  auditTrailPath?: string;
   verificationPolicy?: VerificationPolicy;
 }): SicToolset {
   const mode = args.mode ?? "read-only";
@@ -192,7 +197,7 @@ export function createSicToolsFromClients(args: {
   }
   const reader = args.reader;
   const client = args.client ?? null;
-  const auditTrail = args.auditTrail ?? new AuditTrail();
+  const auditTrail = args.auditTrail ?? (args.auditTrailPath ? AuditTrail.openFile(args.auditTrailPath) : new AuditTrail());
   const verificationPolicy = args.verificationPolicy ?? {};
 
   async function verifyTask(
@@ -246,7 +251,7 @@ export function createSicToolsFromClients(args: {
       {
         name: "sic_list_tasks",
         description:
-          "List SIC escrow tasks, optionally filtered by status (Open, Assigned, Submitted, Accepted, Refunded, Cancelled). Read-only, no transaction.",
+          "List SIC escrow tasks, optionally filtered by status (Open, Assigned, Submitted, Disputed, Accepted, Refunded, Resolved, Cancelled). Read-only, no transaction.",
         schema: z.object({
           status: z.string().optional().describe("Optional status filter, e.g. Open."),
         }),
@@ -274,6 +279,28 @@ export function createSicToolsFromClients(args: {
         description:
           "Verify a submitted SIC task before payout: status, poster, worker, amount, deadline, spec/result hashes and evidence anchor. Fail-closed; sends no transaction. The decision is written to the audit trail.",
         schema: z.object({ taskId: taskIdField, ...expectationFields }),
+      },
+    ),
+    tool(
+      async ({ taskId, workerShareBps }: { taskId: string; workerShareBps: number }) => {
+        const split = await reader.previewResolve(BigInt(taskId), workerShareBps);
+        return JSON.stringify({
+          taskId,
+          workerShareBps,
+          workerGrossUsdc: formatMicroUsdc(split.workerGross),
+          workerNetUsdc: formatMicroUsdc(split.workerNet),
+          feeUsdc: formatMicroUsdc(split.fee),
+          posterRefundUsdc: formatMicroUsdc(split.posterRefund),
+        });
+      },
+      {
+        name: "sic_preview_resolve",
+        description:
+          "Preview a dispute resolution split before resolving: worker gross/net, protocol fee and poster refund for a worker share in basis points (0-10000). Read-only, sends nothing. Always preview before sic_resolve_dispute.",
+        schema: z.object({
+          taskId: taskIdField,
+          workerShareBps: z.number().int().min(0).max(10000).describe("Worker gross share in basis points, 0-10000."),
+        }),
       },
     ),
     tool(
@@ -374,6 +401,15 @@ export function createSicToolsFromClients(args: {
       details: { verification: "passed", evidenceUri: input.evidenceUri ?? null },
     });
   }
+
+
+  function blocked(action: string, taskId: string, reason: string, actorRole: string, evidenceDigest: string | null = null): string {
+    auditTrail.append({ action, decision: "rejected", taskId, actorRole, evidenceDigest, details: { reason } });
+    return JSON.stringify({ dryRun: mode === "dry-run", action, taskId, executed: false, blocked: true, reason, auditHeadHash: auditTrail.headHash });
+  }
+
+  const sameAddress = (a?: string | null, b?: string | null) =>
+    !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
   const writeTools: StructuredToolInterface[] = [
     tool(
@@ -505,6 +541,81 @@ export function createSicToolsFromClients(args: {
         schema: z.object({ taskId: taskIdField, ...expectationFields }),
       },
     ),
+
+    tool(
+      async ({ taskId, worker }: { taskId: string; worker: string }) => {
+        const task = await reader.readTask(BigInt(taskId));
+        if (task.statusName !== "Open") return blocked("assignWorker", taskId, `task status is ${task.statusName}, expected Open`, "poster");
+        if (mode === "write" && !sameAddress(client!.account, task.poster))
+          return blocked("assignWorker", taskId, "signer is not the task poster", "poster");
+        const assignee = asAddress(worker, "worker");
+        return runWrite("assignWorker", { taskId, worker: assignee }, async () => {
+          const tx = await client!.assignWorker(BigInt(taskId), assignee);
+          return { taskId, worker: assignee, txHash: tx.hash, executed: true };
+        }, { taskId, actorRole: "poster", details: { worker: assignee } });
+      },
+      {
+        name: "sic_assign_worker",
+        description: "Assign a specific worker to an open SIC task. Poster only; blocked fail-closed if the task is not Open or the signer is not the poster. Sends a transaction in write mode.",
+        schema: z.object({ taskId: taskIdField, worker: z.string().describe("Worker address to assign.") }),
+      },
+    ),
+    tool(
+      async ({ taskId, reason, evidenceUri }: { taskId: string; reason: string; evidenceUri?: string }) => {
+        const task = await reader.readTask(BigInt(taskId));
+        const reasonHash = /^0x[0-9a-fA-F]{64}$/.test(reason.trim()) ? reason.trim() : hashPayload(reason);
+        if (task.statusName !== "Submitted")
+          return blocked("disputeTask", taskId, `task status is ${task.statusName}, expected Submitted`, "poster-or-worker", reasonHash);
+        if (mode === "write" && !sameAddress(client!.account, task.poster) && !sameAddress(client!.account, task.worker))
+          return blocked("disputeTask", taskId, "signer is neither poster nor worker", "poster-or-worker", reasonHash);
+        const actorRole = mode === "write" && sameAddress(client!.account, task.worker) ? "worker" : "poster";
+        return runWrite("disputeTask", { taskId, reasonHash }, async () => {
+          const tx = await client!.disputeTask(BigInt(taskId), reason);
+          return { taskId, reasonHash, txHash: tx.hash, executed: true };
+        }, { taskId, actorRole, evidenceDigest: reasonHash, details: { evidenceUri: evidenceUri ?? null } });
+      },
+      {
+        name: "sic_dispute_task",
+        description: "Open a dispute on a submitted SIC task during the review window. Poster or worker only; reason is UTF-8 text or a 0x bytes32 hash and only its hash is audited. Blocked fail-closed on wrong status or signer. Sends a transaction in write mode.",
+        schema: z.object({
+          taskId: taskIdField,
+          reason: z.string().min(1).describe("Dispute reason text, or a 0x + 64 hex hash."),
+          evidenceUri: z.string().optional().describe("Off-chain evidence location, recorded in the audit trail."),
+        }),
+      },
+    ),
+    tool(
+      async ({ taskId, workerShareBps, evidenceUri }: { taskId: string; workerShareBps: number; evidenceUri?: string }) => {
+        const [task, config, split] = await Promise.all([
+          reader.readTask(BigInt(taskId)),
+          reader.readConfig(),
+          reader.previewResolve(BigInt(taskId), workerShareBps),
+        ]);
+        const preview = {
+          workerGrossUsdc: formatMicroUsdc(split.workerGross),
+          workerNetUsdc: formatMicroUsdc(split.workerNet),
+          feeUsdc: formatMicroUsdc(split.fee),
+          posterRefundUsdc: formatMicroUsdc(split.posterRefund),
+        };
+        if (task.statusName !== "Disputed")
+          return blocked("resolveDispute", taskId, `task status is ${task.statusName}, expected Disputed`, "arbiter", task.disputeReasonHash);
+        if (mode === "write" && !sameAddress(client!.account, config.arbiter))
+          return blocked("resolveDispute", taskId, "signer is not the escrow arbiter", "arbiter", task.disputeReasonHash);
+        return runWrite("resolveDispute", { taskId, workerShareBps, preview }, async () => {
+          const tx = await client!.resolveDispute(BigInt(taskId), workerShareBps);
+          return { taskId, workerShareBps, preview, txHash: tx.hash, executed: true };
+        }, { taskId, actorRole: "arbiter", evidenceDigest: task.disputeReasonHash, details: { workerShareBps, preview, evidenceUri: evidenceUri ?? null } });
+      },
+      {
+        name: "sic_resolve_dispute",
+        description: "Resolve a disputed SIC task as the escrow arbiter, splitting escrow by workerShareBps (0-10000, fee on worker gross share). Previews the exact split first and blocks fail-closed if the task is not Disputed or the signer is not the arbiter. Sends a transaction in write mode.",
+        schema: z.object({
+          taskId: taskIdField,
+          workerShareBps: z.number().int().min(0).max(10000).describe("Worker gross share in basis points, 0-10000."),
+          evidenceUri: z.string().optional().describe("Off-chain evidence location, recorded in the audit trail."),
+        }),
+      },
+    ),
   ];
 
   return { tools: [...readTools, ...writeTools], reader, client, mode, auditTrail };
@@ -533,6 +644,7 @@ export async function createSicTools(options: SicToolsOptions): Promise<SicTools
     mode,
     allowMainnet,
     auditTrail: options.auditTrail,
+    auditTrailPath: options.auditTrailPath,
     verificationPolicy: options.verificationPolicy,
   });
 }

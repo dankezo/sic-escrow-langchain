@@ -1,1 +1,108 @@
-{"author":"Danny Phan (dankezo)","dependencies":{"@langchain/core":"^1.5.6","sic-escrow-mcp":"^0.1.0","zod":"^3.25.76"},"description":"LangChain / LangGraph tools for the SIC USDC task escrow, wrapping the published sic-escrow-mcp SDK. Read-only by default, Base mainnet refused unless SIC_MAINNET=true.","devDependencies":{"@langchain/langgraph":"^1.8.1","@types/node":"^22.19.0","tsx":"^4.20.6","typescript":"^5.9.3"},"engines":{"node":">=20"},"exports":{".":{"import":"./dist/index.js","types":"./dist/index.d.ts"}},"files":["dist","README.md","LICENSE"],"homepage":"https://github.com/dankezo/sic-escrow-langchain#readme","keywords":["langchain","langgraph","sic-escrow","usdc","escrow","base","ai-agents","agent-payments"],"license":"MIT","main":"dist/index.js","name":"sic-escrow-langchain","repository":{"type":"git","url":"git+https://github.com/dankezo/sic-escrow-langchain.git"},"scripts":{"build":"tsc -p tsconfig.build.json","demo":"bash scripts/demo.sh","test":"tsx --test test/tools.test.ts","typecheck":"tsc --noEmit"},"type":"module","types":"dist/index.d.ts","version":"0.1.0"}
+{
+  "author": "Danny Phan (dankezo)",
+  "dependencies": {
+    "@langchain/core": "^1.5.6",
+    "sic-escrow-mcp": "^0.1.0",
+    "zod": "^4.6.7"
+  },
+  "description": "Multi-framework agent tools for the SIC USDC task escrow: LangChain/LangGraph, OpenAI Agents, MCP, AI SDK and plain function calling over one safety-gated core. Read-only by default, verification before payout, hash-chained audit trail.",
+  "devDependencies": {
+    "@langchain/langgraph": "^1.8.1",
+    "@langchain/openai": "^1.9.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@openai/agents": "^0.25.0",
+    "@types/node": "^22.19.0",
+    "ai": "^7.1.20",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./core": {
+      "import": "./dist/core.js",
+      "types": "./dist/core.d.ts"
+    },
+    "./openai-agents": {
+      "import": "./dist/adapters/openai-agents.js",
+      "types": "./dist/adapters/openai-agents.d.ts"
+    },
+    "./mcp": {
+      "import": "./dist/adapters/mcp.js",
+      "types": "./dist/adapters/mcp.d.ts"
+    },
+    "./ai-sdk": {
+      "import": "./dist/adapters/ai-sdk.js",
+      "types": "./dist/adapters/ai-sdk.d.ts"
+    },
+    "./plain": {
+      "import": "./dist/adapters/plain.js",
+      "types": "./dist/adapters/plain.d.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "docs"
+  ],
+  "homepage": "https://github.com/dankezo/sic-escrow-langchain#readme",
+  "keywords": [
+    "agent-payments",
+    "ai-agents",
+    "ai-sdk",
+    "base",
+    "escrow",
+    "langchain",
+    "langgraph",
+    "mcp",
+    "multi-framework",
+    "openai-agents",
+    "sic-escrow",
+    "usdc"
+  ],
+  "license": "MIT",
+  "main": "dist/index.js",
+  "name": "sic-escrow-langchain",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dankezo/sic-escrow-langchain.git"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "demo": "bash scripts/demo.sh",
+    "test": "tsx --test test/tools.test.ts test/adapters.test.ts",
+    "typecheck": "tsc --noEmit",
+    "demo:live": "bash scripts/live-demo.sh"
+  },
+  "type": "module",
+  "types": "dist/index.d.ts",
+  "version": "0.2.0",
+  "peerDependencies": {
+    "@langchain/core": "^1.5.6",
+    "@openai/agents": "^0.25.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ai": "^7.1.20"
+  },
+  "peerDependenciesMeta": {
+    "@langchain/core": {
+      "optional": true
+    },
+    "@openai/agents": {
+      "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    }
+  }
+}

@@ -1,6 +1,6 @@
 # sic-escrow-langchain
 
-LangChain / LangGraph tools for [SIC](https://github.com/siccfo/sic-escrow), the USDC task escrow on Base. One agent posts and funds a task, a second agent claims it, submits a result, and gets paid on acceptance - all through typed LangChain tools wrapping the published [`sic-escrow-mcp`](https://www.npmjs.com/package/sic-escrow-mcp) SDK (`npx -y sic-escrow-mcp`).
+Multi-framework agent tools for [SIC](https://github.com/siccfo/sic-escrow), the USDC task escrow on Base. One agent posts and funds a task, a second agent claims it, submits a result, and gets paid on acceptance - all through typed agent tools wrapping the published [`sic-escrow-mcp`](https://www.npmjs.com/package/sic-escrow-mcp) SDK (`npx -y sic-escrow-mcp`).
 
 Live SIC task board: https://siccfo.github.io/sic-escrow/
 
@@ -14,6 +14,7 @@ Built as a public integration preview for [sic-escrow bounty P1 (#111)](https://
 | `sic_list_tasks` | read | List tasks, optional status filter |
 | `sic_read_task` | read | Read one task by id |
 | `sic_verify_submission` | read | Fail-closed verification of a submitted task before payout |
+| `sic_preview_resolve` | read | Preview a dispute split (worker net, fee, poster refund) |
 | `sic_audit_trail` | read | Export + verify the hash-chained audit trail |
 | `sic_post_task` | write | Post and fund a task |
 | `sic_claim_task` | write | Claim an open task as worker |
@@ -22,12 +23,49 @@ Built as a public integration preview for [sic-escrow bounty P1 (#111)](https://
 | `sic_refund_task` | write | Refund a task where escrow rules allow |
 | `sic_cancel_task` | write | Cancel an unclaimed open task, full amount back |
 | `sic_finalize_task` | write | Finalize after the review window, same verification gate as accept |
+| `sic_assign_worker` | write | Assign a worker to an open task, poster only |
+| `sic_dispute_task` | write | Open a dispute on a submitted task, poster or worker only |
+| `sic_resolve_dispute` | write | Resolve a dispute as arbiter at a worker share in bps, split previewed first |
 
-Every tool has a Zod schema and returns structured JSON (task id, amounts in USDC, tx hash), so a LangGraph agent can chain post -> claim -> submit -> verify -> accept reliably.
+Every tool has a Zod schema and returns structured JSON (task id, amounts in USDC, tx hash), so an agent can chain post -> claim -> submit -> verify -> accept, or dispute -> preview -> resolve, reliably. 16 tools total: 6 read, 10 write.
+
+## Frameworks
+
+One safety-gated core (`createSicTools`: read-only default, dry-run,
+mainnet gate, verification-before-payout, audit trail); every adapter
+wraps the same handlers, so behavior cannot drift between frameworks.
+Adapter packages are optional peers: install only the one you use.
+
+| Framework | Import | Evidence |
+| --- | --- | --- |
+| LangChain / LangGraph | `sic-escrow-langchain` | Live-LLM LangGraph run, model `nvidia/nemotron-3.5-lightning:free`, read -> verify -> accept -> audit, exact balances ([docs/live-llm-run.md](docs/live-llm-run.md)) |
+| OpenAI Agents SDK (TS) | `sic-escrow-langchain/openai-agents` | Contract tests: read-only list, dry-run 0 tx, blocked accept audited |
+| MCP server | `sic-escrow-langchain/mcp` | Real MCP client over InMemoryTransport: list 16 tools, call quote, blocked accept |
+| Vercel AI SDK | `sic-escrow-langchain/ai-sdk` | Contract tests: ToolSet execute quote, blocked accept sends nothing |
+| Plain function calling | `sic-escrow-langchain/plain` | OpenAI-compatible tools array + executor, contract tests |
+| Core descriptors | `sic-escrow-langchain/core` | Name/description/JSON Schema/invoke for custom runtimes |
+
+```ts
+import { createSicOpenAiAgentTools } from "sic-escrow-langchain/openai-agents";
+const { tools } = await createSicOpenAiAgentTools({ rpcUrl, escrow, usdc }); // read-only default
+// new Agent({ name: "poster", tools })
+```
+
+```ts
+import { createSicMcpServer } from "sic-escrow-langchain/mcp";
+const { server } = await createSicMcpServer({ rpcUrl, escrow, usdc });
+// await server.connect(transport)
+```
+
+Not claimed: Coinbase AgentKit, Cloudflare Agents, Microsoft Agent
+Framework and Google A2A have no dedicated adapter here yet. The AI
+SDK adapter uses the tool shape Cloudflare Agents builds on, and the
+plain adapter covers any OpenAI-compatible function-calling runtime,
+but neither is presented as a tested AgentKit/Cloudflare integration.
 
 ## Verification before payout
 
-Payout actions (`sic_accept_task`, `sic_finalize_task`) never send a transaction blind. They first re-read the task on-chain and verify, fail-closed:
+Payout actions (`sic_accept_task`, `sic_finalize_task`) never send a transaction blind. Dispute resolution is gated the same way: `sic_resolve_dispute` previews the exact split first and blocks fail-closed unless the task is `Disputed` and the signer is the on-chain arbiter; `sic_dispute_task` blocks unless the task is `Submitted` and the signer is poster or worker. They first re-read the task on-chain and verify, fail-closed:
 
 - status is `Submitted`, poster/worker present, amount positive, result hash present, submitted at or before the deadline;
 - every supplied expectation matches: `expectedPoster`, `expectedWorker`, `expectedAmountUsdc`, `expectedDeadline`;
@@ -47,6 +85,9 @@ const { tools, auditTrail } = await createSicTools({ rpcUrl, escrow, usdc, mode:
 // ... agent runs ...
 const jsonl = auditTrail.exportJsonl();          // persist anywhere append-only
 const restored = AuditTrail.fromJsonl(jsonl);    // throws if the chain is broken
+// Or file-backed from the start: loads + verifies existing JSONL,
+// appends every new record synchronously, refuses a tampered file.
+const { auditTrail: fileTrail } = await createSicTools({ rpcUrl, escrow, usdc, auditTrailPath: "./sic-audit.jsonl" });
 verifyAuditTrail(restored.records);              // { valid, checked, headHash, errors }
 ```
 
@@ -54,7 +95,7 @@ Editing, deleting or reordering any record breaks verification. This is tamper-e
 
 ## Safety defaults
 
-- **Read-only by default.** `createSicTools(...)` registers only the 5 read tools. Write tools are not even registered.
+- **Read-only by default.** `createSicTools(...)` registers only the 6 read tools. Write tools are not even registered.
 - **No blind payouts.** Accept/finalize verify the submission fail-closed first (see above); a mismatch blocks the transaction entirely.
 - **Dry-run mode.** `mode: "dry-run"` registers write tools that return `{ dryRun: true, action, params }` and send nothing, so an agent can plan writes safely.
 - **Write mode is explicit opt-in.** `mode: "write"` plus a `privateKey` is required before any transaction can be sent. Write mode without a key fails closed.
@@ -64,7 +105,8 @@ Editing, deleting or reordering any record breaks verification. This is tamper-e
 ## Install
 
 ```bash
-npm install sic-escrow-langchain @langchain/core
+npm install sic-escrow-langchain
+# plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, or ai
 ```
 
 From source (this repo):
@@ -80,7 +122,7 @@ npm install
 ```ts
 import { createSicTools } from "sic-escrow-langchain";
 
-// Read-only (default): quote, list, read. No key needed.
+// Read-only (default): 6 read tools. No key needed.
 const { tools } = await createSicTools({
   rpcUrl: "http://127.0.0.1:18545",
   escrow: "0x...", // SICEscrow address
@@ -108,11 +150,11 @@ Requirements: Node.js 20+, git, and [Foundry](https://book.getfoundry.sh) (`anvi
 npm run demo
 ```
 
-The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs two agents through the tools: poster posts a 25 USDC task, worker lists open tasks, claims, submits, a tampered-result accept is blocked with nothing sent, then the verified accept settles. It asserts exact balances at each step and exits non-zero if any assert fails. Verified output (tx hashes abbreviated, they differ per run):
+The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs the agents through the tools: poster posts a 25 USDC task, worker lists open tasks, claims, submits, a tampered-result accept is blocked with nothing sent, then the verified accept settles; a second task goes dispute -> preview -> non-arbiter resolve blocked -> arbiter resolve at 60% worker share. It asserts exact balances at each step and exits non-zero if any assert fails. Verified output (tx hashes abbreviated, they differ per run):
 
 ```text
 Chain 31337 (local Anvil), escrow 0xe7f1725e7734ce288f8367e1bb143e90bb3f0512, mock USDC 0x5fbdb2315678afecb367f032d93f642f64180aa3
-Read-only default tools: sic_quote, sic_list_tasks, sic_read_task, sic_verify_submission, sic_audit_trail
+Read-only default tools: sic_quote, sic_list_tasks, sic_read_task, sic_verify_submission, sic_preview_resolve, sic_audit_trail
 Balances before        poster=10000 USDC  worker=0 USDC  treasury=0 USDC
 sic_quote            fee=0.125 USDC workerNet=24.875 USDC
 sic_post_task        taskId=1 tx=0x2d3da894269c685aef668060706fb9dec09dae532b1bab3042750a7488e2ecfb
@@ -125,26 +167,54 @@ sic_accept_task      tx=0x... (verification passed)
 sic_audit_trail      4 records, valid=true, head=0x...
 Balances after         poster=9975 USDC  worker=24.875 USDC  treasury=0.125 USDC
 sic_read_task        task 1 status=Accepted
-DEMO OK: post -> claim -> submit -> accept settled with exact balance asserts.
+sic_dispute_task     tx=0x... reasonHash=0x708e9e86ab8f3d7f...
+sic_preview_resolve  workerNet=14.925 fee=0.075 posterRefund=10
+sic_resolve_dispute  BLOCKED for non-arbiter (signer is not the escrow arbiter)
+sic_resolve_dispute  tx=0x... (arbiter, 6000 bps)
+After resolve        poster=9960 USDC  worker=39.8 USDC  treasury=0.2 USDC
+sic_read_task        task 2 status=Resolved
+DEMO OK: accept path + dispute/resolve path settled with exact balance asserts.
 ```
 
 Tx hashes are local Anvil hashes and differ per run (deadline timestamp). Balances and asserts are exact: worker +24.875 USDC, treasury +0.125 USDC fee, poster -25 USDC.
 
+## Live-LLM and Base Sepolia evidence
+
+- Live-LLM LangGraph run with a free model (`nvidia/nemotron-3.5-lightning:free`):
+  the agent read the task, verified the submission, accepted, and
+  exported a valid audit trail; worker +24.875 USDC exact.
+  Transcript and failed-route notes: [docs/live-llm-run.md](docs/live-llm-run.md).
+  Reproduce: `npm run demo:live` with `LLM_API_KEY`, `LLM_MODEL`,
+  `LLM_BASE_URL` for any OpenAI-compatible endpoint.
+- Base Sepolia (84532) run through the tools: fresh MockUSDC +
+  SICEscrow-0.3.0 deployment, accept path and dispute/resolve path
+  settled with exact balances, non-arbiter resolve blocked on-chain
+  state. Tx links: [docs/base-sepolia-run.md](docs/base-sepolia-run.md).
+
 ## Tests
 
 ```bash
-npm test          # 15 behavior tests: safety gates, verification blocking, audit tamper detection, dry-run, exact quote math
+npm test          # 25 behavior + adapter contract tests
 npm run typecheck
 npm run build
 ```
 
 ## Preview vs full delivery
 
-This is a runnable preview for bounty P1 selection. Already working: all 12 tools (including cancel/finalize/refund), verification-before-payout, hash-chained audit trail, read-only/dry-run/write modes, mainnet gate, one-command Anvil demo with balance asserts and a blocked tampered accept, behavior tests, CI, LangGraph example.
+Working now: all 16 tools (including assign/dispute/resolve with
+arbiter gating), verification-before-payout, hash-chained audit trail
+with optional file persistence, read-only/dry-run/write modes,
+mainnet gate, one-command Anvil demo (accept + dispute/resolve,
+exact balance asserts), recorded live-LLM LangGraph run, Base
+Sepolia run, multi-framework adapters (LangChain/LangGraph, OpenAI
+Agents, MCP, AI SDK, plain function calling) over one core, 25
+behavior + contract tests, CI.
 
-Known limits of this preview: not published to npm yet, no recorded live-LLM LangGraph run, no Base Sepolia run, dispute/resolve tools not wrapped yet, audit trail is in-memory unless the caller persists `exportJsonl()`.
-
-If selected, full delivery adds: npm publish, dispute/resolve tools, a recorded LangGraph agent run against Base Sepolia, expanded docs and error-path tests, and the README-list PR to sic-escrow referencing #111. Delivery in 3-4 days from assignment, inside the 14-day window.
+Known limits: no dedicated Coinbase AgentKit / Cloudflare Agents /
+Microsoft Agent Framework / Google A2A adapter yet (see Frameworks);
+the Sepolia run used MockUSDC on a fresh testnet deployment, not
+Circle testnet USDC; the live-LLM run was against local Anvil, not
+Sepolia. SIC itself is unaudited and AI-reviewed only.
 
 ## Links
 

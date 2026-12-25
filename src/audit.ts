@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 /**
  * Append-only, tamper-evident audit trail.
@@ -89,10 +91,17 @@ export function verifyAuditTrail(records: readonly AuditRecord[]): AuditVerifica
   };
 }
 
+export type AuditTrailOptions = {
+  /** Append every new record to this JSONL file (created if missing). */
+  filePath?: string;
+};
+
 export class AuditTrail {
   readonly #records: AuditRecord[] = [];
+  readonly #filePath?: string;
 
-  constructor(records: readonly AuditRecord[] = []) {
+  constructor(records: readonly AuditRecord[] = [], options: AuditTrailOptions = {}) {
+    this.#filePath = options.filePath;
     const check = verifyAuditTrail(records);
     if (!check.valid) {
       throw new Error(`Refusing to extend a broken audit trail: ${check.errors.join("; ")}`);
@@ -113,6 +122,10 @@ export class AuditTrail {
       prevHash: this.headHash,
     };
     const record: AuditRecord = { ...unsigned, hash: auditRecordHash(unsigned) };
+    if (this.#filePath) {
+      mkdirSync(dirname(this.#filePath), { recursive: true });
+      appendFileSync(this.#filePath, `${JSON.stringify(record)}\n`, "utf8");
+    }
     this.#records.push(record);
     return structuredClone(record);
   }
@@ -132,6 +145,17 @@ export class AuditTrail {
   /** One JSON object per line, ready to append to a file or log sink. */
   exportJsonl(): string {
     return this.#records.map((r) => JSON.stringify(r)).join("\n");
+  }
+
+  /**
+   * Open (or create) a file-backed trail. Existing JSONL is loaded and
+   * verified first; a tampered file throws instead of being extended.
+   * New records are appended to the same file synchronously.
+   */
+  static openFile(filePath: string): AuditTrail {
+    if (!existsSync(filePath)) return new AuditTrail([], { filePath });
+    const existing = AuditTrail.fromJsonl(readFileSync(filePath, "utf8"));
+    return new AuditTrail(existing.records, { filePath });
   }
 
   static fromJsonl(jsonl: string): AuditTrail {
