@@ -12,13 +12,27 @@ evidence files in this repository at the 0.3.1 release commit.
 | # | Requirement | Status | Evidence |
 | --- | --- | --- | --- |
 | 1 | Public MIT repository controlled by the builder, calling SIC through `sic-escrow-mcp` SDK | Done | Repo above, `LICENSE` (MIT), `sic-escrow-mcp` dependency in `package.json`, tools in `src/tools.ts` |
-| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command, green run: https://github.com/dankezo/sic-escrow-langchain/actions/runs/51795626186 |
+| 2 | One documented command runs a local Anvil demo: poster posts/funds, second agent claims, submits, gets paid on acceptance, output shows each step | Done | `npm run demo`; `examples/demo.ts` asserts exact balances (worker +24.875, treasury +0.125 on 25 USDC) and exits non-zero on mismatch. CI job "Anvil demo (accept + dispute/resolve)" runs the same command, green run: https://github.com/dankezo/sic-escrow-langchain/actions/runs/52088352809 (HEAD `bbcf1c0`, success). Re-run from a clean clone on 2026-12-28: `git clone ... && cd sic-escrow-langchain && npm run demo` exited 0 in 1m55s first run, printing post -> claim -> submit -> blocked tampered accept -> verified accept (worker 24.875, treasury 0.125) -> dispute/resolve, ending `DEMO OK` |
 | 3 | README explains install/run and links SIC, the live task board, and `npx -y sic-escrow-mcp` | Done | `README.md` (Install, Usage, Runnable demo, Links) |
 | 4 | Safe by default: read-only or dry-run unless writes are explicitly enabled | Done | Read-only default registers 6 read tools only; `mode: "dry-run"` sends nothing; `mode: "write"` needs a key. Role profiles (`poster`/`worker`/`arbiter`/`read-only`) filter write tools at registration; `maxTaskUsdc` cap and `confirmWrite` operator approval fail closed. Tests: `test/tools.test.ts` |
 | 5 | Never prints private keys; placeholder keys only in docs | Done | Keys are options/env only, never logged; audit records digests, not spec/result text or keys. Demo uses public Anvil development keys on chain 31337 only and refuses other chains |
 | 6 | Refuses Base mainnet unless `SIC_MAINNET=true` | Done | `assertChainAllowed` in `src/tools.ts`, re-checked above the SDK gate; test "mainnet gate refuses 8453 without explicit opt-in" |
 | 7 | Short pull request to siccfo/sic-escrow adding the integration to the README list, referencing #111 | Done | https://github.com/siccfo/sic-escrow/pull/148 - adds one integrations row, no contract changes |
 | 8 | Optional Base mainnet round trip of 1 USDC or less | Not claimed | No mainnet funds moved. Instead: Base Sepolia accept + dispute/resolve run with exact balances and tx links, `docs/base-sepolia-run.md` |
+
+## Maintainer judging note (2026-12-28) mapping
+
+- Real integration calling SIC through `sic-escrow-mcp`/SDK: yes,
+  `sic-escrow-mcp` dependency (`^0.1.0`, resolves 0.1.1), imported in
+  `src/tools.ts` / `src/verification.ts`; every tool handler calls the SDK.
+- Public MIT repo controlled by the builder: this repo, `LICENSE` MIT.
+- One documented command, full local Anvil flow, step output: yes,
+  clean-clone command above; output shows each step and exact balances.
+- Not README-only: PR #148 is the short README row; the runnable
+  integration is this repo + npm package, CI runs the demo on every push.
+- No self-claim on-chain, nothing locked/paid before selection: the
+  demo is local Anvil mock USDC only; no mainnet task was posted,
+  claimed, locked or paid for this entry.
 
 ## Extra evidence beyond the minimum
 
@@ -31,7 +45,7 @@ evidence files in this repository at the 0.3.1 release commit.
 - npm registry + clean-install verification for every public export:
   `docs/npm-release.md`,
   SHA-256 `724164e88319d8a37398dffdf1bb6f916c07337f4d625e06d207c90418d04f32`
-  (0.3.0 live as npm `latest`, clean install verified for all 7 exports).
+  (0.3.1 live as npm `latest`, MIT; clean install verified for all 7 exports).
 - Two frameworks in one demo over the same core: LangChain poster
   (role profile + spend cap + operator approval before fund/accept)
   and LlamaIndex FunctionTool worker, plus an arbiter-profile toolset

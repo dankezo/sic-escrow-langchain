@@ -5,6 +5,7 @@
 # tools in this repo. Local chain only, public Anvil keys, no real
 # funds. First run needs network (clone + forge deps) and Foundry.
 set -euo pipefail
+export GIT_TERMINAL_PROGRESS=0
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

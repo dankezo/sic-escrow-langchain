@@ -227,9 +227,15 @@ LangGraph wiring (`createReactAgent`, any ToolNode works the same) is in [`examp
 
 Requirements: Node.js 20+, git, and [Foundry](https://book.getfoundry.sh) (`anvil`, `forge`, `cast`). First run needs network: it clones sic-escrow at a pinned commit into `.cache/` for the upstream mock USDC and `DeployLocal` flow, and installs the pinned Foundry dependencies. No LLM API key needed - tool calls are deterministic, exactly as a LangGraph tool node would invoke them.
 
+From a clean clone, one command (dependencies install automatically
+on first run; about 2 minutes with network, seconds once cached):
+
 ```bash
-npm run demo
+git clone https://github.com/dankezo/sic-escrow-langchain.git && cd sic-escrow-langchain && npm run demo
 ```
+
+Already cloned: `npm run demo`. Local Anvil only (chain 31337, mock
+USDC, public Anvil keys): no mainnet funds are locked or paid.
 
 The demo boots local Anvil (chain 31337), deploys mock USDC + SICEscrow, then runs two frameworks over the same core: a LangChain poster (poster role profile, 25 USDC spend cap, operator approval checkpoint before funding and before accepting) posts a 25 USDC task; a LlamaIndex FunctionTool worker (worker role profile) lists open tasks, claims and submits; a tampered-result accept is blocked with nothing sent, then the verified accept settles. A second task goes dispute -> preview -> arbiter-profile resolve at 60% worker share (the poster toolset does not even register `sic_resolve_dispute`). It asserts exact balances at each step and exits non-zero if any assert fails. CI runs this exact command in the "Anvil demo" job on every push. Verified output (tx hashes abbreviated, they differ per run):
 
@@ -238,23 +244,27 @@ Chain 31337 (local Anvil), escrow 0xe7f1725e7734ce288f8367e1bb143e90bb3f0512, mo
 Read-only default tools: sic_quote, sic_list_tasks, sic_read_task, sic_verify_submission, sic_preview_resolve, sic_audit_trail
 Balances before        poster=10000 USDC  worker=0 USDC  treasury=0 USDC
 sic_quote            fee=0.125 USDC workerNet=24.875 USDC
-sic_post_task        taskId=1 tx=0x2d3da894269c685aef668060706fb9dec09dae532b1bab3042750a7488e2ecfb
+operator approval    postTask task=new amount=25 USDC digest=0x... -> approved
+sic_post_task        taskId=1 tx=0x...
 After post             poster=9975 USDC  worker=0 USDC  treasury=0 USDC
 sic_list_tasks       worker sees open task 1 (25 USDC)
-sic_claim_task       tx=0xb05d592c699e75e8e3994c2e536fae62ce86ee34570cb53f83fe41b9cc59cd82
-sic_submit_result    tx=0x0a221cbe18c1d06b90d8eeb1b5f50aeee3398d36fa8068ae882b98f8637b030e
+sic_claim_task       tx=0x...
+sic_submit_result    tx=0x...
 sic_accept_task      BLOCKED on tampered result (result-hash-matches: ...)
+operator approval    acceptTask task=1 amount=25 USDC digest=0x... -> approved
 sic_accept_task      tx=0x... (verification passed)
 sic_audit_trail      4 records, valid=true, head=0x...
 Balances after         poster=9975 USDC  worker=24.875 USDC  treasury=0.125 USDC
 sic_read_task        task 1 status=Accepted
 sic_dispute_task     tx=0x... reasonHash=0x708e9e86ab8f3d7f...
 sic_preview_resolve  workerNet=14.925 fee=0.075 posterRefund=10
-sic_resolve_dispute  BLOCKED for non-arbiter (signer is not the escrow arbiter)
+sic_resolve_dispute  not registered for poster profile (least privilege)
 sic_resolve_dispute  tx=0x... (arbiter, 6000 bps)
 After resolve        poster=9960 USDC  worker=39.8 USDC  treasury=0.2 USDC
 sic_read_task        task 2 status=Resolved
-DEMO OK: accept path + dispute/resolve path settled with exact balance asserts.
+operator approvals   postTask, acceptTask, postTask, disputeTask
+budget               committed=75 USDC uncertain=0 headroom=25 USDC (cap 100)
+DEMO OK: LangChain poster + LlamaIndex worker + arbiter profile; accept and dispute/resolve settled with exact balance asserts.
 ```
 
 Tx hashes are local Anvil hashes and differ per run (deadline timestamp). Balances and asserts are exact: worker +24.875 USDC, treasury +0.125 USDC fee, poster -25 USDC.
