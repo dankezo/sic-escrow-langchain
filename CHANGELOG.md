@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.1 - 2026-12-27
+
+- Cumulative authorization budget `maxTotalUsdc` (+ optional
+  `budgetLedgerPath` persistent hash-chained JSONL, `SpendBudget`
+  export): post/fund and payout/resolve reserve before dispatch,
+  commit only after settlement verifies, and stay uncertain -
+  still counting against the cap and blocking re-sends of the same
+  action+task - when sending throws or settlement is unverifiable.
+  Operator reconciliation via `spendBudget.reconcile(...)`; tampered
+  ledger files are refused. Counts each money-moving decision, so
+  size it as an authorization budget, not wallet outflow.
+- Digest-bound operator approvals: `confirmWrite` requests carry
+  `approvalDigest` (SHA-256 over chain/escrow/action/role/task/
+  amount/params + one-time nonce) and `expiresAt`; returning
+  `{ approved: true, approvalDigest }` with a mismatched digest
+  blocks the write. Boolean approvals keep working.
+- Post-write settlement verification on every write: the task is
+  re-read and `settlement: { verified, expectedStatus,
+  actualStatus }` is returned and audited; mismatch is uncertain,
+  never silent success.
+- Canonical verification: `npm run verify` runs typecheck, the full
+  suite, build and the Anvil demo, printing `SIC_VERIFY_PASS`.
+  Demo now exercises the budget (75/100 committed, 0 uncertain)
+  and digest-bound approvals with exact asserts.
+- 52 behavior + adapter contract tests (was 31), including budget
+  cap sequences, uncertain/retry blocking, ledger tamper refusal,
+  settlement mismatch, and approval-digest mutation matrix.
+
 ## 0.3.0 - 2026-12-25
 
 - LlamaIndex.TS adapter (`./llamaindex`, optional peer): real

@@ -73,12 +73,15 @@ async function main(): Promise<void> {
     mode: "write",
     roleProfile: "poster",
     maxTaskUsdc: "25",
+    // Cumulative authorization budget: post(25) + accept(25) + post(25)
+    // = 75 of the 100 cap; a fourth money decision would block.
+    maxTotalUsdc: "100",
     confirmWrite: async (request) => {
       approvals.push(request.action);
       console.log(
-        `operator approval    ${request.action} task=${request.taskId ?? "new"} amount=${request.amountUsdc ?? "?"} USDC -> approved`,
+        `operator approval    ${request.action} task=${request.taskId ?? "new"} amount=${request.amountUsdc ?? "?"} USDC digest=${request.approvalDigest.slice(0, 18)}... -> approved`,
       );
-      return true;
+      return { approved: true, approvalDigest: request.approvalDigest };
     },
   });
   const chainId = posterTools.reader.chainId;
@@ -194,7 +197,7 @@ async function main(): Promise<void> {
   // Second task: dispute -> preview -> arbiter resolve at 60% worker share.
   const arbiterTools = await createSicTools({
     rpcUrl: RPC_URL, escrow: ESCROW!, usdc: USDC!,
-    privateKey: ARBITER.privateKey, mode: "write", roleProfile: "arbiter", maxTaskUsdc: "25",
+    privateKey: ARBITER.privateKey, mode: "write", roleProfile: "arbiter", maxTaskUsdc: "25", maxTotalUsdc: "25",
   });
   const beforeDispute = await balances(posterTools);
   const posted2 = await invoke(posterTools, "sic_post_task", {
@@ -234,6 +237,10 @@ async function main(): Promise<void> {
   console.log(`sic_read_task        task ${resolvedTask.taskId} status=${resolvedTask.status}`);
   assert.ok(approvals.includes("postTask") && approvals.includes("acceptTask"), "approval checkpoints before fund and accept");
   console.log(`operator approvals   ${approvals.join(", ")}`);
+  const budget = posterTools.spendBudget!.snapshot();
+  assert.equal(budget.committedMicro, "75000000", "poster budget committed 75 USDC of authorizations");
+  assert.equal(budget.uncertainMicro, "0", "no uncertain budget reservations");
+  console.log(`budget               committed=75 USDC uncertain=0 headroom=25 USDC (cap 100)`);
   console.log("DEMO OK: LangChain poster + LlamaIndex worker + arbiter profile; accept and dispute/resolve settled with exact balance asserts.");
 }
 

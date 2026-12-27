@@ -1,13 +1,13 @@
 # Acceptance evidence manifest - sic-escrow #111
 
-Package: `sic-escrow-langchain@0.3.0`
+Package: `sic-escrow-langchain@0.3.1`
 Repository: https://github.com/dankezo/sic-escrow-langchain
 npm: https://www.npmjs.com/package/sic-escrow-langchain
 Issue: https://github.com/siccfo/sic-escrow/issues/111
 
 Each row maps one acceptance requirement to evidence a maintainer can
 re-check without trusting this document. Hashes are SHA-256 of the
-evidence files in this repository at the 0.3.0 release commit.
+evidence files in this repository at the 0.3.1 release commit.
 
 | # | Requirement | Status | Evidence |
 | --- | --- | --- | --- |
@@ -36,7 +36,13 @@ evidence files in this repository at the 0.3.0 release commit.
   (role profile + spend cap + operator approval before fund/accept)
   and LlamaIndex FunctionTool worker, plus an arbiter-profile toolset
   for dispute resolution. `examples/demo.ts`.
-- 31 behavior + adapter contract tests, including negative cases:
+- Cumulative authorization budget (`maxTotalUsdc`, reserve/commit/
+  uncertain, persistent hash-chained ledger), digest-bound one-time
+  operator approvals, and post-write settlement verification with
+  uncertain-state retry blocking (`src/budget.ts`, `src/tools.ts`).
+- Canonical verification: `npm run verify` (typecheck + tests +
+  build + Anvil demo) prints `SIC_VERIFY_PASS`.
+- 52 behavior + adapter contract tests, including negative cases:
   duplicate claim, early accept, wrong-worker submit, second payout,
   cap exceeded, approval false/error/timeout. `npm test`.
 

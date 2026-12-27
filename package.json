@@ -84,13 +84,14 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "demo": "bash scripts/demo.sh",
-    "test": "tsx --test test/tools.test.ts test/adapters.test.ts",
+    "test": "tsx --test test/tools.test.ts test/adapters.test.ts test/budget.test.ts",
     "typecheck": "tsc --noEmit",
-    "demo:live": "bash scripts/live-demo.sh"
+    "demo:live": "bash scripts/live-demo.sh",
+    "verify": "bash scripts/verify.sh"
   },
   "type": "module",
   "types": "dist/index.d.ts",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "peerDependencies": {
     "@langchain/core": "^1.5.6",
     "@modelcontextprotocol/sdk": "^1.32.3",

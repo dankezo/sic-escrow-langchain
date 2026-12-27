@@ -128,19 +128,38 @@ prompt instructions:
   Above the cap the tool returns `{ blocked: true, executed: false }`,
   sends nothing, and audits the rejection. Amounts are parsed
   exactly to micro-USDC (BigInt), never float.
-- `confirmWrite: async (request) => boolean` is an operator approval
-  checkpoint before every real write (action, role, task id, amount).
-  False, an error, a non-boolean result, or a timeout
-  (`confirmTimeoutMs`, default 30000) all fail closed: nothing is
-  sent and the rejection is audited. Dry-run sends nothing, so it
-  does not ask.
+- `confirmWrite` is an operator approval checkpoint before every
+  real write. The request carries an `approvalDigest`: SHA-256 over
+  chain, escrow, action, role, task, amount, params and a one-time
+  nonce, plus an expiry. Return `true` (legacy) or
+  `{ approved: true, approvalDigest }`; a digest that does not match
+  the exact write blocks it, so an approval cannot be replayed onto
+  a mutated action. False, an error, a non-true result, or a timeout
+  (`confirmTimeoutMs`, default 30000) all fail closed. Dry-run sends
+  nothing, so it does not ask.
+- `maxTotalUsdc: "100"` caps cumulative authorized value across the
+  toolset, not just per task: post/fund and payout/resolve reserve
+  against it before dispatch (concurrent writes cannot share the
+  same headroom), commit only after the post-write status re-read
+  verifies settlement, and stay **uncertain** - still counting, and
+  blocking re-sends of the same action+task - when sending throws or
+  settlement cannot be verified. Uncertain is never auto-released or
+  blindly retried; an operator reconciles it against the chain via
+  `toolset.spendBudget.reconcile(id, "committed" | "released")`.
+  `budgetLedgerPath` persists the hash-chained ledger across
+  restarts and refuses a tampered file. Note the cap counts each
+  money-moving decision (funding a task and later accepting it both
+  count), so size it as an authorization budget, not wallet outflow.
+- Every write re-reads the task afterwards and returns
+  `settlement: { verified, expectedStatus, actualStatus }`. A
+  mismatch is reported as uncertain, never silent success.
 
 ```ts
 const poster = await createSicTools({
   rpcUrl, escrow, usdc, privateKey, mode: "write",
   roleProfile: "poster",
-  maxTaskUsdc: "25",
-  confirmWrite: async ({ action, amountUsdc }) => askOperator(action, amountUsdc),
+  maxTaskUsdc: "25", maxTotalUsdc: "100",
+  confirmWrite: async (req) => ({ approved: await askOperator(req), approvalDigest: req.approvalDigest }),
 });
 const worker = await createSicTools({
   rpcUrl, escrow, usdc, privateKey: workerKey, mode: "write",
@@ -168,7 +187,7 @@ npm install sic-escrow-langchain
 # plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, ai, or llamaindex
 ```
 
-`0.3.0` is live on npm as `latest`. Registry and clean-install verification:
+`0.3.1` is live on npm as `latest`. Registry and clean-install verification:
 [docs/npm-release.md](docs/npm-release.md).
 
 From source (this repo):
@@ -256,7 +275,8 @@ Tx hashes are local Anvil hashes and differ per run (deadline timestamp). Balanc
 ## Tests
 
 ```bash
-npm test          # 31 behavior + adapter contract tests
+npm test          # 52 behavior + adapter contract tests
+npm run verify    # canonical: typecheck + tests + build + Anvil demo, prints SIC_VERIFY_PASS
 npm run typecheck
 npm run build
 ```
@@ -272,7 +292,10 @@ dispute/resolve, exact balance asserts, also run in CI), recorded
 live-LLM LangGraph run, Base Sepolia run, multi-framework adapters
 (LangChain/LangGraph, OpenAI Agents, MCP, AI SDK, plain function
 calling, LlamaIndex) over one core, evidence-manifest payout gate,
-31 behavior + contract tests, CI.
+cumulative authorization budget with reserve/commit/uncertain
+semantics and a persistent hash-chained ledger, digest-bound
+one-time operator approvals, post-write settlement verification,
+52 behavior + contract tests, canonical `npm run verify`, CI.
 
 Acceptance checklist for bounty P1 (#111), mapped to evidence:
 [docs/acceptance-evidence.md](docs/acceptance-evidence.md).

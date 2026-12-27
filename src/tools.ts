@@ -10,7 +10,9 @@ import {
   type TaskView,
 } from "sic-escrow-mcp";
 import { z } from "zod";
+import { createHash, randomUUID } from "node:crypto";
 import { AuditTrail } from "./audit.js";
+import { SpendBudget } from "./budget.js";
 import {
   verifySubmission,
   type SubmissionExpectations,
@@ -46,7 +48,24 @@ export type SicWriteConfirmationRequest = {
   /** Task amount in USDC when known before sending, else null. */
   amountUsdc: string | null;
   params: Record<string, unknown>;
+  /**
+   * SHA-256 over the canonical approval descriptor (chain, escrow,
+   * action, role, task, amount, params digest). An operator UI should
+   * display this digest and return it with the approval; a returned
+   * digest that does not match blocks the write, so an approval given
+   * for one action can never be replayed onto a mutated one.
+   */
+  approvalDigest: string;
+  /** One-time nonce inside the digest: identical writes get distinct approvals. */
+  approvalNonce: string;
+  /** Approval is only valid until this ISO timestamp. */
+  expiresAt: string;
 };
+
+/** Boolean (legacy) or digest-bound approval. */
+export type SicWriteConfirmationVerdict =
+  | boolean
+  | { approved: boolean; approvalDigest?: string };
 
 /**
  * Operator approval hook for real writes. Return true to allow the
@@ -57,7 +76,23 @@ export type SicWriteConfirmationRequest = {
  */
 export type SicWriteConfirmationHook = (
   request: SicWriteConfirmationRequest,
-) => boolean | Promise<boolean>;
+) => SicWriteConfirmationVerdict | Promise<SicWriteConfirmationVerdict>;
+
+/** Canonical digest binding an operator approval to one exact write. */
+export function approvalDigestFor(descriptor: {
+  chainId: number; escrow: string; action: string; actorRole: string;
+  taskId: string | null; amountUsdc: string | null; params: Record<string, unknown>;
+  approvalNonce?: string;
+}): string {
+  const canonical = (value: unknown): string => {
+    if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+    if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+  };
+  return `0x${createHash("sha256").update(canonical(descriptor)).digest("hex")}`;
+}
 
 const PROFILE_WRITE_TOOLS: Record<SicRoleProfile, ReadonlySet<string>> = {
   "read-only": new Set(),
@@ -96,6 +131,17 @@ export type SicToolsOptions = {
    * fail-closed and send nothing. Parsed exactly to micro-USDC.
    */
   maxTaskUsdc?: string;
+  /**
+   * Cumulative spend cap in USDC across this toolset (and across
+   * restarts with budgetLedgerPath). Post/fund and payout/resolve
+   * reserve against it before sending; uncertain sends keep counting
+   * and block re-sends of the same action+task until reconciled.
+   */
+  maxTotalUsdc?: string;
+  /** JSONL file for a persistent budget ledger (hash-chained). */
+  budgetLedgerPath?: string;
+  /** Shared budget ledger; created from maxTotalUsdc if omitted. */
+  spendBudget?: SpendBudget;
   /** Operator approval hook for real writes; fail-closed. */
   confirmWrite?: SicWriteConfirmationHook;
   /** Approval timeout in milliseconds. Default 30000. */
@@ -243,6 +289,8 @@ export type SicToolset = {
   auditTrail: AuditTrail;
   roleProfile: SicRoleProfile | null;
   maxTaskUsdc: string | null;
+  maxTotalUsdc: string | null;
+  spendBudget: SpendBudget | null;
 };
 
 /**
@@ -259,6 +307,9 @@ export function createSicToolsFromClients(args: {
   verificationPolicy?: VerificationPolicy;
   roleProfile?: SicRoleProfile;
   maxTaskUsdc?: string;
+  maxTotalUsdc?: string;
+  budgetLedgerPath?: string;
+  spendBudget?: SpendBudget;
   confirmWrite?: SicWriteConfirmationHook;
   confirmTimeoutMs?: number;
 }): SicToolset {
@@ -277,6 +328,9 @@ export function createSicToolsFromClients(args: {
     throw new Error(`Unknown roleProfile "${String(roleProfile)}".`);
   }
   const maxTaskMicro = args.maxTaskUsdc === undefined ? null : parseUsdc(args.maxTaskUsdc);
+  const spendBudget = args.spendBudget ??
+    (args.maxTotalUsdc === undefined ? null
+      : new SpendBudget(parseUsdc(args.maxTotalUsdc), { filePath: args.budgetLedgerPath }));
   const confirmTimeoutMs = args.confirmTimeoutMs ?? 30_000;
   if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0) {
     throw new Error("confirmTimeoutMs must be a positive finite number.");
@@ -389,6 +443,7 @@ export function createSicToolsFromClients(args: {
       async () =>
         JSON.stringify({
           ...auditTrail.verify(),
+          budget: spendBudget ? spendBudget.snapshot() : null,
           records: auditTrail.records,
           jsonl: auditTrail.exportJsonl(),
         }),
@@ -410,11 +465,23 @@ export function createSicToolsFromClients(args: {
       auditTrail,
       roleProfile,
       maxTaskUsdc: maxTaskMicro === null ? null : formatMicroUsdc(maxTaskMicro),
+      maxTotalUsdc: spendBudget === null ? null : formatMicroUsdc(spendBudget.maxTotalMicro),
+      spendBudget,
     };
   }
 
   // In dry-run mode every write tool reports the call it would make and
   // sends nothing. In write mode it calls the SDK client for real.
+  /** Actions that authorize money out of escrow or the signer wallet. */
+  const MONEY_ACTIONS = new Set(["postTask", "acceptTask", "finalizeTask", "resolveDispute"]);
+  /** Expected on-chain task status after each write settles. */
+  const EXPECTED_STATUS: Record<string, string> = {
+    postTask: "Open", claimTask: "Assigned", assignWorker: "Assigned",
+    submitResult: "Submitted", acceptTask: "Accepted", finalizeTask: "Accepted",
+    disputeTask: "Disputed", resolveDispute: "Resolved",
+    refundTask: "Refunded", cancelTask: "Cancelled",
+  };
+
   async function runWrite(
     action: string,
     params: Record<string, unknown>,
@@ -428,114 +495,154 @@ export function createSicToolsFromClients(args: {
       amountMicro?: bigint | null;
     },
   ): Promise<string> {
-    if (maxTaskMicro !== null && audit.amountMicro != null && audit.amountMicro > maxTaskMicro) {
-      const reason =
-        `task amount ${formatMicroUsdc(audit.amountMicro)} USDC exceeds maxTaskUsdc ` +
-        `${formatMicroUsdc(maxTaskMicro)} USDC`;
+    const reject = (reason: string, extra: Record<string, unknown> = {}) => {
       const record = auditTrail.append({
-        action,
-        decision: "rejected",
-        taskId: audit.taskId ?? null,
-        actorRole: audit.actorRole,
+        action, decision: "rejected",
+        taskId: audit.taskId ?? null, actorRole: audit.actorRole,
         evidenceDigest: audit.evidenceDigest ?? null,
-        details: {
-          ...(audit.details ?? {}),
-          reason,
-          amountUsdc: formatMicroUsdc(audit.amountMicro),
-          maxTaskUsdc: formatMicroUsdc(maxTaskMicro),
-        },
+        details: { ...(audit.details ?? {}), reason, ...extra },
       });
       return JSON.stringify({
-        dryRun: mode === "dry-run",
-        action,
-        taskId: audit.taskId ?? null,
-        executed: false,
-        blocked: true,
-        reason,
-        auditHash: record.hash,
+        dryRun: mode === "dry-run", action, taskId: audit.taskId ?? null,
+        executed: false, blocked: true, reason, auditHash: record.hash,
       });
+    };
+    if (maxTaskMicro !== null && audit.amountMicro != null && audit.amountMicro > maxTaskMicro) {
+      return reject(
+        `task amount ${formatMicroUsdc(audit.amountMicro)} USDC exceeds maxTaskUsdc ` +
+        `${formatMicroUsdc(maxTaskMicro)} USDC`,
+        { amountUsdc: formatMicroUsdc(audit.amountMicro), maxTaskUsdc: formatMicroUsdc(maxTaskMicro) },
+      );
     }
     if (mode === "dry-run") {
       const record = auditTrail.append({
-        action,
-        decision: "dry-run",
-        taskId: audit.taskId ?? null,
-        actorRole: audit.actorRole,
+        action, decision: "dry-run",
+        taskId: audit.taskId ?? null, actorRole: audit.actorRole,
         evidenceDigest: audit.evidenceDigest ?? null,
         details: audit.details ?? {},
       });
       return JSON.stringify({ dryRun: true, action, params, auditHash: record.hash });
     }
+    // Cumulative budget: reserve before approval/dispatch so concurrent
+    // writes cannot both pass against the same headroom. A committed or
+    // uncertain reservation for the same action+task blocks re-sends
+    // (double-pay guard) until an operator reconciles it.
+    let reservationId: string | null = null;
+    if (spendBudget && MONEY_ACTIONS.has(action) && audit.amountMicro != null) {
+      if (spendBudget.hasBlockingReservation(action, audit.taskId ?? null)) {
+        return reject(
+          `${action} for task ${audit.taskId} already has a committed/uncertain budget ` +
+          `reservation; reconcile it against the chain before re-sending`,
+          { budget: spendBudget.snapshot() },
+        );
+      }
+      reservationId = spendBudget.reserve(action, audit.taskId ?? null, audit.amountMicro);
+      if (reservationId === null) {
+        return reject(
+          `cumulative spend cap maxTotalUsdc ${formatMicroUsdc(spendBudget.maxTotalMicro)} USDC ` +
+          `would be exceeded by ${formatMicroUsdc(audit.amountMicro)} USDC`,
+          { budget: spendBudget.snapshot() },
+        );
+      }
+    }
     if (args.confirmWrite) {
+      const approvalNonce = randomUUID();
+      const approvalDigest = approvalDigestFor({
+        chainId: reader.chainId, escrow: reader.escrow, action,
+        actorRole: audit.actorRole, taskId: audit.taskId ?? null,
+        amountUsdc: audit.amountMicro == null ? null : formatMicroUsdc(audit.amountMicro),
+        params, approvalNonce,
+      });
       let approved = false;
       let rejection = "operator approval was not granted";
       try {
         const verdict = await Promise.race([
-          Promise.resolve(
-            args.confirmWrite({
-              action,
-              actorRole: audit.actorRole,
-              taskId: audit.taskId ?? null,
-              amountUsdc:
-                audit.amountMicro == null ? null : formatMicroUsdc(audit.amountMicro),
-              params,
-            }),
-          ),
-          new Promise<never>((_resolve, reject) => {
+          Promise.resolve(args.confirmWrite({
+            action, actorRole: audit.actorRole,
+            taskId: audit.taskId ?? null,
+            amountUsdc: audit.amountMicro == null ? null : formatMicroUsdc(audit.amountMicro),
+            params, approvalDigest, approvalNonce,
+            expiresAt: new Date(Date.now() + confirmTimeoutMs).toISOString(),
+          })),
+          new Promise<never>((_resolve, rejectPromise) => {
             const timer = setTimeout(
-              () => reject(new Error(`operator approval timed out after ${confirmTimeoutMs}ms`)),
+              () => rejectPromise(new Error(`operator approval timed out after ${confirmTimeoutMs}ms`)),
               confirmTimeoutMs,
             );
             timer.unref?.();
           }),
         ]);
-        approved = verdict === true;
-        if (!approved) rejection = "operator approval returned a non-true result";
+        if (verdict === true) approved = true;
+        else if (verdict && typeof verdict === "object" && verdict.approved === true) {
+          if (verdict.approvalDigest !== undefined && verdict.approvalDigest !== approvalDigest) {
+            rejection = "operator approval digest does not match this exact write (mutated or replayed approval)";
+          } else approved = true;
+        } else rejection = "operator approval returned a non-true result";
       } catch (error) {
         rejection = error instanceof Error ? error.message : String(error);
       }
       if (!approved) {
-        const record = auditTrail.append({
-          action,
-          decision: "rejected",
-          taskId: audit.taskId ?? null,
-          actorRole: audit.actorRole,
-          evidenceDigest: audit.evidenceDigest ?? null,
-          details: { ...(audit.details ?? {}), reason: rejection },
-        });
-        return JSON.stringify({
-          dryRun: false,
-          action,
-          taskId: audit.taskId ?? null,
-          executed: false,
-          blocked: true,
-          reason: rejection,
-          auditHash: record.hash,
-        });
+        if (reservationId) spendBudget!.release(reservationId);
+        return reject(rejection, { approvalDigest });
       }
     }
     try {
       const result = await send();
+      const settledTaskId =
+        audit.taskId ?? (typeof result.taskId === "string" ? result.taskId : null);
+      // Post-settlement verification: re-read the task and check the
+      // status the write was supposed to produce. A mismatch means the
+      // outcome is uncertain (never silently "success"): the budget
+      // reservation stays uncertain and blocks re-sends.
+      let settlement: Record<string, unknown> | null = null;
+      const expectedStatus = EXPECTED_STATUS[action];
+      if (settledTaskId !== null && expectedStatus) {
+        try {
+          const after = await reader.readTask(BigInt(settledTaskId));
+          settlement = {
+            verified: after.statusName === expectedStatus,
+            expectedStatus, actualStatus: after.statusName,
+          };
+        } catch (error) {
+          settlement = {
+            verified: false, expectedStatus, actualStatus: null,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+      if (reservationId) {
+        if (settlement === null || settlement.verified === true) spendBudget!.commit(reservationId);
+        else spendBudget!.markUncertain(reservationId);
+      }
       const record = auditTrail.append({
-        action,
-        decision: "executed",
-        taskId:
-          audit.taskId ?? (typeof result.taskId === "string" ? result.taskId : null),
+        action, decision: "executed",
+        taskId: settledTaskId,
         actorRole: audit.actorRole,
         evidenceDigest: audit.evidenceDigest ?? null,
-        details: { ...(audit.details ?? {}), txHash: result.txHash ?? null },
+        details: {
+          ...(audit.details ?? {}), txHash: result.txHash ?? null,
+          settlement, budgetReservation: reservationId,
+        },
       });
-      return JSON.stringify({ dryRun: false, action, ...result, auditHash: record.hash });
+      return JSON.stringify({
+        dryRun: false, action, ...result, settlement,
+        budget: spendBudget ? spendBudget.snapshot() : null,
+        auditHash: record.hash,
+      });
     } catch (error) {
+      // The transaction may still have landed: keep the amount counted
+      // as uncertain instead of freeing budget for a blind retry.
+      if (reservationId) spendBudget!.markUncertain(reservationId);
       auditTrail.append({
-        action,
-        decision: "failed",
+        action, decision: "failed",
         taskId: audit.taskId ?? null,
         actorRole: audit.actorRole,
         evidenceDigest: audit.evidenceDigest ?? null,
         details: {
           ...(audit.details ?? {}),
           error: error instanceof Error ? error.message : String(error),
+          budgetReservation: reservationId,
+          budgetState: reservationId ? "uncertain" : null,
         },
       });
       throw error;
@@ -810,6 +917,8 @@ export function createSicToolsFromClients(args: {
     auditTrail,
     roleProfile,
     maxTaskUsdc: maxTaskMicro === null ? null : formatMicroUsdc(maxTaskMicro),
+    maxTotalUsdc: spendBudget === null ? null : formatMicroUsdc(spendBudget.maxTotalMicro),
+    spendBudget,
   };
 }
 
@@ -840,6 +949,9 @@ export async function createSicTools(options: SicToolsOptions): Promise<SicTools
     verificationPolicy: options.verificationPolicy,
     roleProfile: options.roleProfile,
     maxTaskUsdc: options.maxTaskUsdc,
+    maxTotalUsdc: options.maxTotalUsdc,
+    budgetLedgerPath: options.budgetLedgerPath,
+    spendBudget: options.spendBudget,
     confirmWrite: options.confirmWrite,
     confirmTimeoutMs: options.confirmTimeoutMs,
   });

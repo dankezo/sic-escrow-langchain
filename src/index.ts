@@ -1,5 +1,6 @@
 export {
   BASE_MAINNET_CHAIN_ID,
+  approvalDigestFor,
   assertChainAllowed,
   createSicTools,
   createSicToolsFromClients,
@@ -9,6 +10,7 @@ export {
   type SicRoleProfile,
   type SicToolsMode,
   type SicWriteConfirmationHook,
+  type SicWriteConfirmationVerdict,
   type SicWriteConfirmationRequest,
   type SicToolsOptions,
   type SicToolset,
@@ -42,3 +44,10 @@ export {
   type EvidenceManifestFile,
   type EvidenceManifestResult,
 } from "./evidence-manifest.js";
+export {
+  BUDGET_GENESIS_HASH,
+  SpendBudget,
+  type BudgetRecord,
+  type BudgetReservationState,
+  type BudgetSnapshot,
+} from "./budget.js";
