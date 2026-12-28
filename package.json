@@ -2,7 +2,7 @@
   "author": "Danny Phan (dankezo)",
   "dependencies": {
     "@langchain/core": "^1.5.6",
-    "sic-escrow-mcp": "^0.1.0",
+    "sic-escrow-mcp": "^0.1.1",
     "zod": "^4.6.7"
   },
   "description": "Multi-framework agent tools for the SIC USDC task escrow: LangChain/LangGraph, OpenAI Agents, MCP, AI SDK, LlamaIndex and plain function calling over one safety-gated core. Read-only by default, verification before payout, evidence manifests, hash-chained audit trail.",
@@ -91,7 +91,7 @@
   },
   "type": "module",
   "types": "dist/index.d.ts",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "peerDependencies": {
     "@langchain/core": "^1.5.6",
     "@modelcontextprotocol/sdk": "^1.32.3",
@@ -115,5 +115,11 @@
     "llamaindex": {
       "optional": true
     }
+  },
+  "overrides": {
+    "sic-escrow-mcp": {
+      "zod": "^4.6.7"
+    },
+    "domutils": "^4.1.0"
   }
 }

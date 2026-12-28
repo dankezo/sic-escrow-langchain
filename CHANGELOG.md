@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.2 - 2026-12-28
+
+- Dependency audit fix: `sic-escrow-mcp` bumped to `^0.1.1` and
+  root `overrides` pin its nested `zod` to `^4.6.7` (was 3.25.76,
+  GHSA-mrhx-c7xc-m3w5 / CVE-2023-54404, high) and dev-only
+  `domutils` to `^4.1.0`. Full-tree advisory count 7 -> 0
+  (measured 2026-12-28 against the npm registry advisory data;
+  consumer install of 0.3.1 showed exactly 1 high, the nested
+  zod). The vulnerable path was not reachable through the
+  upstream tools (scalar schemas only, no unbounded collections),
+  but the advisory is removed, not argued away.
+- Honest limit: npm `overrides` apply at the root only, so
+  consumers of the published package still need the one-line
+  override in the README until upstream `sic-escrow-mcp` ships
+  zod >= 4.6.6. Verified on a clean 0.3.1 consumer install:
+  adding the override takes audit 1 high -> 0, import intact.
+- No code changes. Typecheck, 52/52 tests, build and the
+  one-command Anvil demo (`DEMO OK`) re-verified after the bump.
+
 ## 0.3.1 - 2026-12-27
 
 - Cumulative authorization budget `maxTotalUsdc` (+ optional

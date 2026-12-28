@@ -187,8 +187,21 @@ npm install sic-escrow-langchain
 # plus your framework, e.g. @langchain/core @langchain/langgraph, @openai/agents, @modelcontextprotocol/sdk, ai, or llamaindex
 ```
 
-`0.3.1` is live on npm as `latest`. Registry and clean-install verification:
-[docs/npm-release.md](docs/npm-release.md).
+`0.3.1` is live on npm as `latest`; `0.3.2` (dependency audit fix,
+see CHANGELOG) is staged in this repo. Registry and clean-install
+verification: [docs/npm-release.md](docs/npm-release.md).
+
+Audit note: upstream `sic-escrow-mcp` nests `zod@3.25.76`
+(GHSA-mrhx-c7xc-m3w5, high). This repo pins it to `^4.6.7` via
+`overrides` (full-tree advisories 7 -> 0). npm overrides apply at
+the root only, so until upstream ships zod >= 4.6.6, consumers
+should add the same override to their own `package.json`:
+
+```json
+"overrides": { "sic-escrow-mcp": { "zod": "^4.6.7" } }
+```
+
+Verified on a clean consumer install: audit 1 high -> 0.
 
 From source (this repo):
 
